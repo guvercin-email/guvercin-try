@@ -1,0 +1,65 @@
+name: pages
+
+# Builds the Vite app and publishes dist/ to GitHub Pages at try.guvercin.email.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Required by actions/deploy-pages: id-token proves the artifact came from this
+# run, pages grants the deployment itself.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# A queued deploy should wait for the running one rather than race it, so
+# cancel-in-progress stays off here — unlike ci, where the newest push wins.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      # The app routes with BrowserRouter, so /settings is a real path that only
+      # exists client-side. GitHub Pages has no rewrite rules; what it does have
+      # is 404.html, which it serves for any path it cannot find. Copying the
+      # entry point there lets the router take over and draw the right screen.
+      # The response is still a 404 status — fine for a demo nobody should be
+      # indexing, and robots.txt keeps crawlers out of it anyway.
+      - name: Add the SPA fallback
+        run: cp dist/index.html dist/404.html
+
+      # Pages serves the custom domain only if the deployment carries a CNAME.
+      - name: Add the custom domain
+        run: echo 'try.guvercin.email' > dist/CNAME
+
+      # The try build is a mock — no real mail, no backend. Keeping it out of
+      # search results stops it competing with guvercin.email for the name.
+      - name: Keep crawlers out
+        run: |
+          printf 'User-agent: *\nDisallow: /\n' > dist/robots.txt
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
