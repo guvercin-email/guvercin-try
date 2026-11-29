@@ -9,15 +9,15 @@ browser. There is no IMAP connection, no SMTP, no Rust process, no database.
 
 ## How it works
 
-The app was copied verbatim from `guvercin-desktop/frontend`. Rather than
-editing components to fake their data, two seams were replaced underneath them:
+The demo follows the 0.2.0 desktop frontend. It keeps the demo badge and browser
+bootstrap, with two adapters behind the shared interface:
 
 **1. The network — `src/mock/`**
 
 `src/mock/install.js` is imported first in `main.jsx` and swaps `window.fetch`
-for `src/mock/server.js`, which answers every `/api/...` request from an
-in-memory store. Response shapes mirror `rust-backend` exactly, so not one
-component, hook or util needed changing.
+for `src/mock/server.js`, which answers application API requests from an
+in-memory store. The demo uses the reserved `guvercin-demo.invalid` hostname
+for its API requests. The fetch adapter handles them inside the tab.
 
 - `data.js` — the demo dataset (mail, contacts, tasks, events), anchored to
   "now" so the inbox always looks freshly delivered.
@@ -38,8 +38,8 @@ the way "nothing to do" would, so the browser build never touches Tauri.
 
 By design, and mostly self-evident in the UI:
 
-- Sending real mail. Composing, formatting and "sending" all work; the message
-  lands in Sent locally and goes nowhere.
+- Sending real mail. Composing and formatting work in the demo. A simulated send
+  adds the message to Sent in this tab. You can schedule or cancel it in Outbox.
 - Google / Microsoft / CalDAV sign-in and sync — these report unavailable.
 - Attachment download, raw-source view and remote images.
 - Detached mail and compose windows (there is only one browser window).

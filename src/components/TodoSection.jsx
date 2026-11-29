@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { isRtlLanguage } from '../i18n.js'
 import { formatIsoLocalDate, formatIsoLocalDateTime, parseIsoLocal } from '../utils/calendarApi.js'
 import { requestNewEvent, subscribeNewTask } from '../utils/crossLinks.js'
 import { useOfflineSync } from '../context/OfflineSyncContext.jsx'
 import { notifyReminder } from '../utils/notifications.js'
 import { getNotificationSettings, isWithinQuietHours } from '../utils/notificationSettings.js'
 import {
-  clearCompleted, createTask, createTaskList, deleteTask, deleteTaskList, emptyTask,
-  fetchTaskLists, fetchTasks, googleStatus, googleSyncTasks, normalizeTask, updateTask,
-  updateTaskList,
+  caldavGetConfig, caldavSetConfig, caldavStatus, caldavSyncTasks, clearCompleted,
+  createTask, createTaskList, deleteTask, deleteTaskList, emptyTask, fetchTaskLists,
+  fetchTasks, getTasksBackend, googleSyncTasks, googleTasksAccess, normalizeTask,
+  reorderTask, setTasksBackend, updateTask, updateTaskList,
 } from '../utils/todoApi.js'
+import { googleReconnect } from '../utils/calendarApi.js'
+import { DavAccountModal, SyncChoiceModal, syncLabel } from './SyncSetup.jsx'
 import './TodoSection.css'
 
 const LIST_COLORS = [
@@ -52,6 +56,7 @@ function dueLabel(task, locale, t) {
 export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small', searchQuery }) {
   const { t, i18n } = useTranslation()
   const locale = i18n.language || 'en'
+  const collapsedGlyph = isRtlLanguage(locale) ? '◂' : '▸'
   const { networkOnline } = useOfflineSync()
 
   const [lists, setLists] = useState([])
@@ -67,7 +72,14 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
   const [showCompleted, setShowCompleted] = useState(false)
   const [creatingList, setCreatingList] = useState(false)
   const [renamingId, setRenamingId] = useState(null)
-  const [googleAvailable, setGoogleAvailable] = useState(false)
+  // Tasks sync backend: '', 'google', 'caldav' (VTODO) or 'local' (single-choice).
+  const [backend, setBackend] = useState('')
+  const [googleGmail, setGoogleGmail] = useState(false) // account is a Google account
+  const [googleGranted, setGoogleGranted] = useState(false) // token actually grants Tasks
+  const [caldavAvailable, setCaldavAvailable] = useState(false)
+  const [caldavOpen, setCaldavOpen] = useState(false)
+  const [cloudOpen, setCloudOpen] = useState(false) // choice modal (onboarding + settings)
+  const [reconnecting, setReconnecting] = useState(false)
   const [toasts, setToasts] = useState([])
   const syncBusy = useRef(false)
   const firedReminders = useRef(new Set())
@@ -110,10 +122,35 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
     const id = setTimeout(() => reload(), search ? 220 : 0)
     return () => clearTimeout(id)
   }, [reload, search])
+  // Load the sync backend choice + backend availability for this account, then
+  // silently adopt an already-working backend when nothing has been chosen yet.
+  // Anything else leaves the choice unmade, so the toolbar offers "Set up sync".
+  // Mirrors the Calendar tab; CalDAV tasks reuse the calendar's CalDAV account.
   useEffect(() => {
-    if (!accountId) { setGoogleAvailable(false); return }
+    if (!accountId) {
+      setBackend(''); setGoogleGmail(false); setGoogleGranted(false); setCaldavAvailable(false)
+      return undefined
+    }
     let alive = true
-    googleStatus(accountId).then((s) => { if (alive) setGoogleAvailable(!!s.available) }).catch(() => {})
+    ;(async () => {
+      const [pref, access, caldav] = await Promise.all([
+        getTasksBackend(accountId).catch(() => ({ backend: '' })),
+        googleTasksAccess(accountId).catch(() => ({ gmail: false, granted: false })),
+        caldavStatus(accountId).catch(() => ({ available: false })),
+      ])
+      if (!alive) return
+      const chosen = pref.backend || ''
+      setBackend(chosen)
+      setGoogleGmail(!!access.gmail)
+      setGoogleGranted(!!access.granted)
+      setCaldavAvailable(!!caldav.available)
+      if (chosen) return
+      if (access.gmail && access.granted) {
+        setTasksBackend(accountId, 'google').catch(() => {}); setBackend('google')
+      } else if (caldav.available) {
+        setTasksBackend(accountId, 'caldav').catch(() => {}); setBackend('caldav')
+      }
+    })()
     return () => { alive = false }
   }, [accountId])
 
@@ -129,15 +166,20 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
     return () => clearInterval(id)
   }, [accountId])
 
-  // ── Google sync (always on, no button) ──
-  // Runs quietly in the background: on every change (debounced), periodically,
-  // and once Google becomes available.
+  // ── Two-way sync (always on for the chosen backend, no button) ──
+  // Runs quietly in the background: on every change (debounced), periodically, and
+  // as soon as a backend becomes available. Only the single chosen backend syncs;
+  // 'local' (or an unmade choice) syncs nothing.
+  const syncEnabled = (backend === 'google' && googleGranted) || (backend === 'caldav' && caldavAvailable)
   const runSyncRef = useRef(async () => {})
   runSyncRef.current = async () => {
-    if (!googleAvailable || !networkOnline || syncBusy.current) return
+    // Cloud sync only runs while online — no point hammering Google/CalDAV with
+    // failing requests offline. The local view keeps refreshing regardless.
+    if (!syncEnabled || !networkOnline || syncBusy.current) return
     syncBusy.current = true
     try {
-      await googleSyncTasks(accountId)
+      if (backend === 'google') await googleSyncTasks(accountId)
+      else await caldavSyncTasks(accountId)
       await refreshAll({ silent: true })
     } catch { /* transient network / auth issues are non-fatal */ } finally {
       syncBusy.current = false
@@ -146,18 +188,58 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
 
   const syncTimerRef = useRef(null)
   const syncSoon = useCallback(() => {
-    if (!googleAvailable) return
+    if (!syncEnabled) return
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current)
     syncTimerRef.current = setTimeout(() => runSyncRef.current(), 1200)
-  }, [googleAvailable])
+  }, [syncEnabled])
   useEffect(() => () => { if (syncTimerRef.current) clearTimeout(syncTimerRef.current) }, [])
 
   useEffect(() => {
-    if (!googleAvailable || !networkOnline) return undefined
+    if (!syncEnabled || !networkOnline) return undefined
     runSyncRef.current()
     const id = setInterval(() => runSyncRef.current(), 30000)
     return () => clearInterval(id)
-  }, [googleAvailable, networkOnline])
+  }, [syncEnabled, networkOnline])
+
+  // ── Sync-choice handlers (shared by onboarding + settings) ──
+  const chooseGoogle = useCallback(async () => {
+    if (reconnecting) return
+    setReconnecting(true)
+    try {
+      await googleReconnect(accountId, (p) => {
+        if (p === 'pending') pushToast(t('Complete sign-in in your browser, then return here…'), 'info')
+      })
+      await setTasksBackend(accountId, 'google').catch(() => {})
+      setBackend('google'); setGoogleGranted(true); setGoogleGmail(true)
+      setCloudOpen(false)
+      pushToast(t('Connected to Google Tasks.'), 'info')
+      setTimeout(() => runSyncRef.current(), 100)
+    } catch (e) {
+      pushToast(e.message || t('Google sign-in failed. Please try again.'), 'error')
+    } finally {
+      setReconnecting(false)
+    }
+  }, [accountId, reconnecting, pushToast, t])
+
+  const chooseCaldav = useCallback(() => { setCloudOpen(false); setCaldavOpen(true) }, [])
+
+  const chooseLocal = useCallback(async () => {
+    await setTasksBackend(accountId, 'local').catch(() => {})
+    setBackend('local'); setCloudOpen(false)
+    pushToast(t('Tasks will stay on this device only.'), 'info')
+  }, [accountId, pushToast, t])
+
+  // The CalDAV form and the API talk in the same shapes; bind the account id here so
+  // the shared modal stays store-agnostic. This is the *same* CalDAV account the
+  // Calendar tab configures — connecting here also connects the calendar.
+  const caldavGet = useCallback(() => caldavGetConfig(accountId), [accountId])
+  const caldavSet = useCallback((payload) => caldavSetConfig(accountId, payload), [accountId])
+  const describeCaldav = useCallback((res) => {
+    const n = res && typeof res.taskLists === 'number' ? res.taskLists : null
+    return n != null
+      ? t('Connected — {{count}} task list(s) found.', { count: n })
+      : t('CalDAV connected.')
+  }, [t])
 
   // ── Due-date reminders: fire an in-app toast + OS notification as tasks come
   // due (mirrors the calendar). Timed tasks fire at their due time; date-only
@@ -214,18 +296,35 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
     return tasks
   }, [tasks, view])
 
-  const active = filtered.filter((x) => !x.card.completed)
+  const [manualOrder, setManualOrder] = useState(() => localStorage.getItem('task_order') === 'manual')
+  const draggedTask = useRef(null)
+  const canReorder = manualOrder && view.kind === 'list' && !search
+  const active = useMemo(() => filtered.filter((x) => !x.card.completed), [filtered])
   const completed = filtered.filter((x) => x.card.completed)
 
   const buckets = useMemo(() => {
+    if (canReorder) {
+      const items = [...active].sort((a, b) => a.position - b.position || a.id - b.id)
+      return items.length ? [{ key: 'manual', items }] : []
+    }
     const order = ['overdue', 'today', 'upcoming', 'none']
     const map = { overdue: [], today: [], upcoming: [], none: [] }
     for (const task of active) map[bucketOf(task)]?.push(task)
     return order.map((key) => ({ key, items: map[key] })).filter((b) => b.items.length)
-  }, [active])
+  }, [active, canReorder])
+
+  const moveTask = async (source, target, after = false) => {
+    if (!canReorder || source === target) return
+    try {
+      await reorderTask(accountId, view.listId, source, target, after)
+      await reload({ silent: true })
+    } catch (error) {
+      pushToast(error.message || t('Could not reorder tasks.'), 'error')
+    }
+  }
 
   const bucketTitle = (key) => ({
-    overdue: t('Overdue'), today: t('Today'), upcoming: t('Upcoming'), none: t('No date'),
+    manual: t('Manual order'), overdue: t('Overdue'), today: t('Today'), upcoming: t('Upcoming'), none: t('No date'),
   }[key] || key)
 
   // ── Task ops ──
@@ -408,6 +507,11 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
         <ul>
           <li><button className="db-submenu-main-btn" onClick={openNew}>{btn(icon('plus'), t('New task'))}</button></li>
           <li><button className="db-submenu-main-btn" onClick={() => setCreatingList(true)}>{btn(icon('label'), t('New list'))}</button></li>
+          <li>
+            <button className="db-submenu-main-btn" onClick={() => setCloudOpen(true)} title={t('Tasks sync')}>
+              {btn(icon('settings'), syncLabel(t, backend, 'CalDAV'))}
+            </button>
+          </li>
         </ul>
       </div>
 
@@ -443,8 +547,8 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
               <InlineNameInput key={l.listId} initial={l.name} onSubmit={(name) => submitRenameList(l.listId, name)} onCancel={() => setRenamingId(null)} />
             ) : (
               <div key={l.listId} className={`td-nav-item td-list-row ${view.kind === 'list' && view.listId === l.listId ? 'active' : ''}`}>
-                <button className="td-list-row-main" onClick={() => setView({ kind: 'list', listId: l.listId })}>
-                  <ColorDot color={l.color} onPick={(c) => recolorList(l, c)} />
+                <ColorDot color={l.color} label={t('Change list color')} onPick={(c) => recolorList(l, c)} />
+                <button type="button" className="td-list-row-main" onClick={() => setView({ kind: 'list', listId: l.listId })}>
                   <span className="td-nav-label">{l.name}</span>
                   <span className="td-nav-count">{l.count}</span>
                 </button>
@@ -461,6 +565,15 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
         <section className="td-main">
           <div className="td-main-head">
             <h2 className="td-main-title">{headerTitle}{loading && <span className="td-loading">•••</span>}</h2>
+            {view.kind === 'list' && (
+              <label>
+                <input type="checkbox" checked={manualOrder} onChange={(event) => {
+                  setManualOrder(event.target.checked)
+                  localStorage.setItem('task_order', event.target.checked ? 'manual' : 'due')
+                }} />
+                {t('Manual order')}
+              </label>
+            )}
           </div>
 
           <div className="td-scroll">
@@ -474,8 +587,30 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
             {buckets.map((b) => (
               <div key={b.key} className="td-bucket">
                 <div className={`td-bucket-head ${b.key}`}>{bucketTitle(b.key)} <span className="td-bucket-count">{b.items.length}</span></div>
-                {b.items.map((rec) => (
+                {b.items.map((rec, index) => (
                   <TaskRow key={rec.id} rec={rec} locale={locale} t={t} showList={view.kind !== 'list'} lists={lists}
+                    dragProps={canReorder ? {
+                      draggable: true,
+                      onDragStart: (event) => {
+                        draggedTask.current = rec.id
+                        event.dataTransfer.effectAllowed = 'move'
+                        event.dataTransfer.setData('application/x-guvercin-task', String(rec.id))
+                      },
+                      onDragOver: (event) => {
+                        if (draggedTask.current != null && draggedTask.current !== rec.id) event.preventDefault()
+                      },
+                      onDrop: (event) => {
+                        const source = draggedTask.current
+                        if (source == null) return
+                        event.preventDefault()
+                        draggedTask.current = null
+                        const row = event.currentTarget.getBoundingClientRect()
+                        void moveTask(source, rec.id, event.clientY >= row.top + row.height / 2)
+                      },
+                      onDragEnd: () => { draggedTask.current = null },
+                    } : undefined}
+                    onMoveUp={canReorder && index > 0 ? () => moveTask(rec.id, b.items[index - 1].id) : undefined}
+                    onMoveDown={canReorder && index + 1 < b.items.length ? () => moveTask(rec.id, b.items[index + 1].id, true) : undefined}
                     onToggle={() => toggleComplete(rec)} onStar={() => toggleStar(rec)} onOpen={() => openEditor(rec)} />
                 ))}
               </div>
@@ -483,11 +618,13 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
 
             {completed.length > 0 && (
               <div className="td-bucket td-completed">
-                <button className="td-bucket-head td-completed-head" onClick={() => setShowCompleted((s) => !s)}>
-                  <span>{showCompleted ? '▾' : '▸'} {t('Completed')}</span>
-                  <span className="td-bucket-count">{completed.length}</span>
-                  <button className="td-clear-btn" onClick={(e) => { e.stopPropagation(); handleClearCompleted() }}>{t('Clear')}</button>
-                </button>
+                <div className="td-bucket-head">
+                  <button type="button" className="td-completed-head" aria-expanded={showCompleted} onClick={() => setShowCompleted((s) => !s)}>
+                    <span>{showCompleted ? '▾' : collapsedGlyph} {t('Completed')}</span>
+                    <span className="td-bucket-count">{completed.length}</span>
+                  </button>
+                  <button type="button" className="td-clear-btn" onClick={handleClearCompleted}>{t('Clear')}</button>
+                </div>
                 {showCompleted && completed.map((rec) => (
                   <TaskRow key={rec.id} rec={rec} locale={locale} t={t} showList={view.kind !== 'list'} lists={lists}
                     onToggle={() => toggleComplete(rec)} onStar={() => toggleStar(rec)} onOpen={() => openEditor(rec)} />
@@ -505,6 +642,55 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
           onDelete={draftId ? () => handleDelete(null) : null} />
       )}
 
+      {/* ── Sync-choice modal (first-run onboarding + settings) ── */}
+      {cloudOpen && (
+        <SyncChoiceModal
+          t={t}
+          title={t('Tasks sync')}
+          intro={t('Choose where your tasks live. You can change this anytime.')}
+          backend={backend}
+          davKey="caldav"
+          googleAvailable={googleGmail}
+          reconnecting={reconnecting}
+          googleTitle={t('Google Tasks')}
+          googleDesc={t('Two-way sync with your Google account.')}
+          davTitle={t('Another server (CalDAV)')}
+          davDesc={t('To-do lists on Nextcloud, iCloud Reminders, Fastmail, Radicale…')}
+          localTitle={t('This device only')}
+          localDesc={t('No cloud. Tasks stay local to this app.')}
+          onGoogle={chooseGoogle}
+          onDav={chooseCaldav}
+          onLocal={chooseLocal}
+          onClose={() => setCloudOpen(false)}
+        />
+      )}
+
+      {/* ── CalDAV account modal (shared with the Calendar tab) ── */}
+      {caldavOpen && (
+        <DavAccountModal
+          t={t}
+          title={t('CalDAV account')}
+          hint={t('Sync tasks two-way with any CalDAV server that stores to-dos (Nextcloud Tasks, iCloud Reminders, Fastmail, Radicale…). This is the same account the Calendar tab uses. Most providers need an app-specific password.')}
+          urlPlaceholder="https://caldav.example.com/"
+          getConfig={caldavGet}
+          setConfig={caldavSet}
+          describeResult={describeCaldav}
+          pushToast={pushToast}
+          onClose={() => setCaldavOpen(false)}
+          onChanged={async (available) => {
+            setCaldavAvailable(available)
+            if (available) {
+              await setTasksBackend(accountId, 'caldav').catch(() => {})
+              setBackend('caldav')
+              setTimeout(() => runSyncRef.current(), 100)
+            } else if (backend === 'caldav') {
+              await setTasksBackend(accountId, '').catch(() => {})
+              setBackend('')
+            }
+          }}
+        />
+      )}
+
       <div className="td-toasts">
         {toasts.map((toast) => (
           <div key={toast.id} className={`td-toast td-toast--${toast.type}`}>
@@ -519,16 +705,20 @@ export default function TodoSection({ accountId, toolbarStyle = 'icon_text_small
 
 // ─────────────────────────── Task row ───────────────────────────
 
-function TaskRow({ rec, locale, t, showList, lists, onToggle, onStar, onOpen }) {
+function TaskRow({ rec, locale, t, showList, lists, onToggle, onStar, onOpen, dragProps, onMoveUp, onMoveDown }) {
   const card = rec.card
   const overdue = !card.completed && bucketOf(rec) === 'overdue'
   const list = lists.find((l) => l.listId === card.listId)
-  const subDone = (card.subtasks || []).filter((s) => s.done).length
-  const subTotal = (card.subtasks || []).length
+  const flatten = (nodes = []) => nodes.flatMap((node) => [node, ...flatten(node.children)])
+  const subtasks = flatten(card.subtasks)
+  const subDone = subtasks.filter((subtask) => subtask.done).length
+  const subTotal = subtasks.length
   const due = dueLabel(rec, locale, t)
 
   return (
-    <div className={`td-task ${card.completed ? 'done' : ''}`}>
+    <div className={`td-task ${card.completed ? 'done' : ''}`} {...dragProps}>
+      {onMoveUp && <button type="button" className="td-icon-btn" aria-label={t('Move task up')} onClick={onMoveUp}>↑</button>}
+      {onMoveDown && <button type="button" className="td-icon-btn" aria-label={t('Move task down')} onClick={onMoveDown}>↓</button>}
       <button className={`td-check ${card.completed ? 'on' : ''}`} onClick={onToggle} title={t('Toggle complete')} aria-label={t('Toggle complete')}>
         {card.completed ? '✓' : ''}
       </button>
@@ -558,6 +748,27 @@ function splitDue(due) {
   }
 }
 
+function SubtaskTree({ entries, onChange, t, depth = 0 }) {
+  const patch = (index, change) => onChange(entries.map((entry, position) =>
+    position === index ? { ...entry, ...change } : entry))
+  return entries.map((entry, index) => (
+    <div key={index} style={{ marginInlineStart: depth ? 16 : 0 }}>
+      <div className="td-subrow">
+        <input type="checkbox" checked={entry.done} aria-label={t('Toggle complete')}
+          onChange={(event) => patch(index, { done: event.target.checked })} />
+        <input className="td-input" value={entry.title} aria-label={t('Subtask title')}
+          onChange={(event) => patch(index, { title: event.target.value })} />
+        {depth < 4 && <button type="button" className="td-icon-btn" aria-label={t('Add a nested subtask')}
+          onClick={() => patch(index, { children: [...(entry.children || []), { title: '', done: false }] })}>＋</button>}
+        <button type="button" className="td-icon-btn" aria-label={t('Delete subtask')}
+          onClick={() => onChange(entries.filter((_, position) => position !== index))}>✕</button>
+      </div>
+      {!!entry.children?.length && <SubtaskTree entries={entry.children} depth={depth + 1} t={t}
+        onChange={(children) => patch(index, { children })} />}
+    </div>
+  ))
+}
+
 function TaskEditor({ t, draft, setDraft, saving, isNew, lists, onCancel, onSave, onDelete, onAddToCalendar }) {
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }))
   const { date, time } = splitDue(draft.due)
@@ -574,7 +785,6 @@ function TaskEditor({ t, draft, setDraft, saving, isNew, lists, onCancel, onSave
     else set({ due: date || draft.due.split('T')[0] || '', hasDueTime: false })
   }
 
-  const setSub = (i, patch) => set({ subtasks: draft.subtasks.map((s, j) => (j === i ? { ...s, ...patch } : s)) })
   const addSub = () => { const v = newSub.trim(); if (!v) return; set({ subtasks: [...draft.subtasks, { title: v, done: false }] }); setNewSub('') }
 
   return (
@@ -640,13 +850,7 @@ function TaskEditor({ t, draft, setDraft, saving, isNew, lists, onCancel, onSave
 
           <div className="td-form-section">
             <div className="td-form-section-title">{t('Subtasks')}</div>
-            {draft.subtasks.map((s, i) => (
-              <div key={i} className="td-subrow">
-                <button className={`td-check td-check--sm ${s.done ? 'on' : ''}`} onClick={() => setSub(i, { done: !s.done })}>{s.done ? '✓' : ''}</button>
-                <input className="td-input" value={s.title} onChange={(e) => setSub(i, { title: e.target.value })} />
-                <button className="td-icon-btn" onClick={() => set({ subtasks: draft.subtasks.filter((_, j) => j !== i) })}>✕</button>
-              </div>
-            ))}
+            <SubtaskTree entries={draft.subtasks} t={t} onChange={(subtasks) => set({ subtasks })} />
             <div className="td-subrow td-subrow--add">
               <span className="td-check td-check--sm td-check--ghost" />
               <input className="td-input" placeholder={t('Add a subtask')} value={newSub} onChange={(e) => setNewSub(e.target.value)}
@@ -683,16 +887,17 @@ function InlineNameInput({ initial = '', placeholder, onSubmit, onCancel }) {
   )
 }
 
-function ColorDot({ color, onPick }) {
+function ColorDot({ color, label, onPick }) {
   const [open, setOpen] = useState(false)
   return (
-    <span className="td-colordot-wrap" onClick={(e) => e.preventDefault()}>
-      <button type="button" className="td-colordot" style={{ background: color }} onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen((o) => !o) }} />
+    <span className="td-colordot-wrap">
+      <button type="button" className="td-colordot" aria-label={label} aria-expanded={open}
+        style={{ background: color }} onClick={() => setOpen((o) => !o)} />
       {open && (
         <span className="td-colorpop" onMouseLeave={() => setOpen(false)}>
           {LIST_COLORS.map((c) => (
-            <button key={c} type="button" className="td-colorpop-swatch" style={{ background: c }}
-              onClick={(e) => { e.preventDefault(); e.stopPropagation(); onPick(c); setOpen(false) }} />
+            <button key={c} type="button" className="td-colorpop-swatch" aria-label={c}
+              style={{ background: c }} onClick={() => { onPick(c); setOpen(false) }} />
           ))}
         </span>
       )}

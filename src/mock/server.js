@@ -41,7 +41,18 @@ function mailsIn(mailbox) {
   return rows.sort((a, b) => new Date(b.preview.date) - new Date(a.preview.date))
 }
 
-const findMail = (uid) => store.mails.find((m) => m.preview.id === String(uid))
+const findMail = (uid, mailbox) => store.mails.find((mail) => mail.preview.id === String(uid) && (
+  !mailbox || mailbox === mail.mailbox || isStarredView(mailbox)
+))
+
+function sendDueMessages() {
+  const now = Date.now()
+  store.scheduled = store.scheduled.filter(({ payload, scheduled_at }) => {
+    if (Date.parse(scheduled_at) > now) return true
+    store.mails.push(messageFromCompose(payload, 'Sent'))
+    return false
+  })
+}
 
 function mailboxCounts() {
   const counts = {}
@@ -65,6 +76,7 @@ function messageFromCompose(payload, mailbox) {
     mailbox,
     preview: {
       id: uid,
+      uid_validity: 1,
       message_id: `<${uid}.demo@guvercin.app>`,
       in_reply_to: '',
       references: '',
@@ -83,6 +95,7 @@ function messageFromCompose(payload, mailbox) {
     },
     content: {
       id: uid,
+      uid_validity: 1,
       subject: payload.subject || '(no subject)',
       from_name: store.account.display_name || '',
       from_address: payload.from || store.account.email_address,
@@ -91,6 +104,7 @@ function messageFromCompose(payload, mailbox) {
       date,
       html_body: html,
       plain_body: payload.body_text || '',
+      draft_send_options: payload.draft_send_options,
       attachments: (payload.attachments || []).map((a, i) => ({
         id: `${uid}-${i}`,
         filename: a.filename,
@@ -112,7 +126,7 @@ function escapeHtml(value) {
 // Apply a queued offline action to the store. The real backend replays these
 // against IMAP; here the local state simply is the truth.
 function applyAction({ action_type: type, target_uid: uid, target_folder: folder, payload = {} }) {
-  const mail = uid ? findMail(uid) : null
+  const mail = uid ? findMail(uid, folder) : null
 
   switch (type) {
     case 'mark_read':
@@ -122,9 +136,11 @@ function applyAction({ action_type: type, target_uid: uid, target_folder: folder
       if (mail) mail.preview.seen = false
       break
     case 'flag':
+    case 'star':
       if (mail) mail.preview.flagged = true
       break
     case 'unflag':
+    case 'unstar':
       if (mail) mail.preview.flagged = false
       break
     case 'delete':
@@ -141,10 +157,12 @@ function applyAction({ action_type: type, target_uid: uid, target_folder: folder
       if (mail && payload.destination) mail.mailbox = payload.destination
       break
     case 'label':
+    case 'label_add':
+    case 'label_remove':
       if (mail && payload.label) {
         const label = String(payload.label)
         const has = mail.preview.labels.some((l) => l.toLowerCase() === label.toLowerCase())
-        if (payload.remove) {
+        if (payload.remove || type === 'label_remove') {
           mail.preview.labels = mail.preview.labels.filter((l) => l.toLowerCase() !== label.toLowerCase())
         } else if (!has) {
           mail.preview.labels.push(label)
@@ -152,9 +170,25 @@ function applyAction({ action_type: type, target_uid: uid, target_folder: folder
       }
       break
     case 'send':
-    case 'forward':
+      if (Date.parse(payload.scheduled_send_at) > Date.now()) {
+        store.scheduled.push({ id: newId(), scheduled_at: payload.scheduled_send_at, payload })
+        break
+      }
       store.mails.push(messageFromCompose(payload, 'Sent'))
       break
+    case 'forward':
+    case 'forward_many': {
+      const targets = type === 'forward_many'
+        ? (payload.targets || []).map((target) => findMail(target.uid, target.mailbox)) : [mail]
+      for (const original of targets.filter(Boolean)) {
+        const subject = payload.subject || `${payload.subject_prefix || 'Fwd:'} ${original.preview.subject}`
+        store.mails.push(messageFromCompose({ ...payload, subject,
+          body_text: [payload.body_text, original.content.plain_body].filter(Boolean).join('\n\n'),
+          body_html: [payload.body_html, original.content.html_body].filter(Boolean).join('<hr>'),
+        }, 'Sent'))
+      }
+      break
+    }
     case 'save_draft': {
       // Re-saving a draft replaces the previous copy rather than piling up.
       if (uid) store.mails = store.mails.filter((m) => m.preview.id !== String(uid))
@@ -179,6 +213,48 @@ function naiveMs(isoLocal) {
   if (!m) return null
   const [, y, mo, d, h, mi] = m
   return Date.UTC(Number(y), Number(mo) - 1, Number(d), h ? Number(h) : 0, mi ? Number(mi) : 0)
+}
+
+const DAY_MS = 86_400_000
+
+function calendarInstances(event, from, to) {
+  const { id, card } = event
+  const firstStart = naiveMs(card.start)
+  if (firstStart === null) return []
+  const duration = Math.max(naiveMs(card.end) - firstStart, card.allDay ? DAY_MS : 60_000)
+  const { freq = 'none', interval = 1, byWeekday = [], count, until } = card.recurrence || {}
+  const recurring = freq !== 'none'
+  const first = new Date(firstStart)
+  const results = []
+  const step = Math.max(1, Number(interval) || 1)
+  const calendar = store.calendars.find((item) => item.calendarId === card.calendarId)
+  const untilMs = naiveMs(until)
+  const format = (value) => new Date(value).toISOString().slice(0, card.allDay ? 10 : 16)
+  let occurrences = 0
+
+  for (let day = 0; day <= 36_600; day++) {
+    const original = firstStart + day * DAY_MS
+    if (original > to || (untilMs !== null && original >= untilMs + DAY_MS)) break
+    const date = new Date(original)
+    const months = (date.getUTCFullYear() - first.getUTCFullYear()) * 12 + date.getUTCMonth() - first.getUTCMonth()
+    const matches = day === 0 || (freq === 'daily' && day % step === 0)
+      || (freq === 'weekly' && Math.floor(day / 7) % step === 0
+        && (byWeekday.length ? byWeekday.includes(date.getUTCDay()) : day % 7 === 0))
+      || ((freq === 'monthly' || freq === 'yearly') && months % (freq === 'monthly' ? step : step * 12) === 0
+        && date.getUTCDate() === first.getUTCDate())
+    if (!matches) continue
+    if (count > 0 && ++occurrences > count) break
+    const change = event.occurrences?.[original]
+    const startMs = change ? naiveMs(change.start) : original
+    const endMs = change ? naiveMs(change.end) ?? startMs + duration : original + duration
+    if (change !== null && startMs <= to && endMs >= from) {
+      results.push({ id, calendarId: card.calendarId, calendarName: calendar?.name || '',
+        calendarColor: calendar?.color || '#3b82f6', isRecurring: recurring, instanceKey: `${id}@${original}`,
+        startMs, endMs, card: change || { ...card, start: format(startMs), end: format(endMs) } })
+    }
+    if (!recurring) break
+  }
+  return results
 }
 
 // ── Routing ──
@@ -360,13 +436,14 @@ route('POST', P('/api/offline/:id/search-advanced'), searchHandler)
 route('POST', P('/api/mail/:id/search-advanced'), searchHandler)
 
 // Offline sync
+route('PUT', P('/api/mail-sync/settings'), () => new Response(null, { status: 204 }))
 route('GET', P('/api/offline/:id/status'), () =>
   json({
     network_online: navigator.onLine,
     backend_reachable: true,
     imap_reachable: true,
     smtp_reachable: true,
-    queue_depth: store.queueDepth,
+    queue_depth: store.queueDepth + store.scheduled.length,
     sync_state: 'idle',
     last_sync_at: store.lastSyncAt,
     last_error: null,
@@ -380,10 +457,21 @@ route('POST', P('/api/offline/:id/sync-now'), () => {
 })
 route('POST', P('/api/offline/:id/sync-mailbox'), () => json({ status: 'ok', processed: 0 }))
 route('GET', P('/api/offline/:id/mailbox-counts'), () => json({ counts: mailboxCounts() }))
+route('GET', P('/api/offline/:id/outbox'), () => json(store.scheduled.map(({ id, scheduled_at, payload }) => ({
+  id, scheduled_at, subject: payload.subject, recipients: (payload.to || []).join(', '),
+  status: 'pending', attempt_count: 0, can_cancel: true, retryable: false,
+}))))
+route('POST', P('/api/offline/:id/outbox/:entryId/cancel'), (_m, params) => {
+  store.scheduled = store.scheduled.filter((entry) => String(entry.id) !== params[1])
+  return ok()
+})
+route('POST', P('/api/offline/:id/retry-actions'), () => ok())
+route('POST', P('/api/offline/:id/spam-feedback'), () => ok())
 
 route('POST', P('/api/offline/:id/actions'), (_m, _p, body) => {
   const draftId = applyAction(body || {})
-  return json({ status: 'ok', queued_id: newId(), draft_id: draftId })
+  return json({ status: 'ok', queued_id: newId(), draft_id: draftId,
+    draft_mailbox: draftId ? 'Drafts' : null, draft_uid_validity: draftId ? 1 : null })
 })
 
 route('GET', P('/api/offline/:id/config'), () => json(store.offlineConfig))
@@ -523,6 +611,14 @@ route('DELETE', P('/api/contacts/:id/:contactId'), (_m, params) => {
 })
 
 // Tasks
+for (const [section, key] of [['tasks', 'tasksBackend'], ['contacts', 'contactsBackend']]) {
+  route('GET', P(`/api/${section}/:id/backend`), () => json({ backend: store[key] }))
+  route('PUT', P(`/api/${section}/:id/backend`), (_m, _p, body) => {
+    store[key] = body?.backend === 'local' ? 'local' : ''
+    return json({ backend: store[key] })
+  })
+}
+route('GET', P('/api/carddav/:id/address-books'), () => json([]))
 route('GET', P('/api/tasks/:id'), (_m, _p, _b, url) => {
   const list = url.searchParams.get('list')
   const search = (url.searchParams.get('search') || '').toLowerCase()
@@ -555,6 +651,17 @@ route('POST', P('/api/tasks/:id/lists'), (_m, _p, body) => {
   const record = { listId: newId(), name: body?.name || 'New list', color: body?.color || '#3b82f6', isDefault: false, count: 0 }
   store.taskLists.push(record)
   return json(record)
+})
+route('POST', P('/api/tasks/:id/lists/:listId/reorder'), (_m, params, body) => {
+  const rows = store.tasks.filter((task) => String(task.card.listId) === params[1] && !task.card.completed)
+    .sort((a, b) => (a.position ?? a.id) - (b.position ?? b.id))
+  const source = rows.find((task) => task.id === Number(body?.source))
+  const ordered = rows.filter((task) => task !== source)
+  const target = ordered.findIndex((task) => task.id === Number(body?.before))
+  if (!source || target < 0) return json({ message: 'Select two open tasks in the same list.' }, 400)
+  ordered.splice(target + Number(body.after === true), 0, source)
+  ordered.forEach((task, position) => { task.position = position })
+  return ok()
 })
 route('PUT', P('/api/tasks/:id/lists/:listId'), (_m, params, body) => {
   const list = store.taskLists.find((l) => String(l.listId) === String(params[1]))
@@ -605,19 +712,10 @@ route('GET', P('/api/calendar/:id/events'), (_m, _p, _b, url) => {
   let rows = store.events
   if (visible) rows = rows.filter((e) => visible.has(String(e.card.calendarId)))
   if (search) rows = rows.filter((e) => `${e.card.title} ${e.card.location} ${e.card.description}`.toLowerCase().includes(search))
-  if (from != null && to != null) {
-    const lo = Number(from)
-    const hi = Number(to)
-    rows = rows.filter((e) => {
-      // Recurring events are kept in range so the grid still shows them; the UI
-      // expands the rule itself.
-      if (e.card.recurrence?.freq && e.card.recurrence.freq !== 'none') return true
-      const start = naiveMs(e.card.start)
-      const end = naiveMs(e.card.end) ?? start
-      return start != null && end >= lo && start <= hi
-    })
-  }
-  return json(rows)
+  const now = Date.now()
+  const lo = from === null ? now - 31 * DAY_MS : Number(from)
+  const hi = to === null ? now + 31 * DAY_MS : Number(to)
+  return json(rows.flatMap((event) => calendarInstances(event, lo, hi)))
 })
 
 route('GET', P('/api/calendar/:id/events/:eventId'), (_m, params) => {
@@ -636,6 +734,14 @@ route('PUT', P('/api/calendar/:id/events/:eventId'), (_m, params, body) => {
   record.card = { ...record.card, ...(body || {}) }
   record.updatedAt = new Date().toISOString()
   return json(record)
+})
+route('POST', P('/api/calendar/:id/events/:eventId/occurrence'), (_m, params, body) => {
+  const event = store.events.find((item) => String(item.id) === params[1])
+  if (!event) return notFound('Event not found')
+  if (!Number.isFinite(body?.original)) return json({ message: 'Invalid occurrence.' }, 400)
+  event.occurrences ??= {}
+  event.occurrences[body.original] = body.card ? { ...event.card, ...body.card } : null
+  return ok()
 })
 route('DELETE', P('/api/calendar/:id/events/:eventId'), (_m, params) => {
   store.events = store.events.filter((e) => String(e.id) !== String(params[1]))
@@ -684,6 +790,7 @@ route('POST', P('/api/calendar/:id/caldav-sync'), () =>
 // ── Dispatch ──
 
 async function handle(request, url) {
+  sendDueMessages()
   const method = request.method.toUpperCase()
   const path = url.pathname
 
@@ -727,7 +834,7 @@ export function installMockApi() {
       return realFetch(input, init)
     }
 
-    if (!url.pathname.startsWith('/api/')) return realFetch(input, init)
+    if (url.origin !== 'https://guvercin-demo.invalid' && !url.pathname.startsWith('/api/')) return realFetch(input, init)
 
     // A touch of latency keeps the loading states in the UI visible, the way
     // they are against a real IMAP server.

@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
+import { useTranslation } from 'react-i18next'
 import { EditorState, TextSelection } from 'prosemirror-state'
 import { EditorView } from 'prosemirror-view'
 import { Schema, DOMParser as PmDOMParser, DOMSerializer } from 'prosemirror-model'
 import { schema as basicSchema } from 'prosemirror-schema-basic'
 import { addListNodes } from 'prosemirror-schema-list'
 import { keymap } from 'prosemirror-keymap'
-import { baseKeymap, toggleMark, wrapIn } from 'prosemirror-commands'
+import { baseKeymap, setBlockType, toggleMark, wrapIn } from 'prosemirror-commands'
 import { history, undo, redo } from 'prosemirror-history'
 import { inputRules, wrappingInputRule, smartQuotes, emDash, ellipsis } from 'prosemirror-inputrules'
 import { gapCursor } from 'prosemirror-gapcursor'
 import { wrapInList, splitListItem, liftListItem, sinkListItem } from 'prosemirror-schema-list'
 import { useComposeEditorContext } from '../context/ComposeEditorContext.jsx'
+import ComposeIcon from './ComposeIcon.jsx'
 import './ComposeEditor.css'
 
 /* ─── Emoji palette ─── */
@@ -126,7 +128,33 @@ function buildSchema() {
             },
         })
 
-    const withList = addListNodes(baseNodes, 'paragraph block*', 'block')
+    const withTable = baseNodes.append({
+        table: {
+            group: 'block',
+            content: 'table_row+',
+            isolating: true,
+            parseDOM: [{ tag: 'table' }],
+            toDOM: () => ['table', { style: 'border-collapse: collapse' }, ['tbody', 0]],
+        },
+        table_row: {
+            content: '(table_cell | table_header)+',
+            parseDOM: [{ tag: 'tr' }],
+            toDOM: () => ['tr', 0],
+        },
+        table_cell: {
+            content: 'block+',
+            isolating: true,
+            parseDOM: [{ tag: 'td' }],
+            toDOM: () => ['td', { style: 'border: 1px solid #888; padding: 4px' }, 0],
+        },
+        table_header: {
+            content: 'block+',
+            isolating: true,
+            parseDOM: [{ tag: 'th' }],
+            toDOM: () => ['th', { style: 'border: 1px solid #888; padding: 4px' }, 0],
+        },
+    })
+    const withList = addListNodes(withTable, 'paragraph block*', 'block')
 
     return new Schema({ nodes: withList, marks })
 }
@@ -287,6 +315,7 @@ export default function ComposeEditor({
     toolbarVisible = true,
     onInlineImageFilesSelected,
 }) {
+    const { t } = useTranslation()
     const editorRef = useRef(null)
     const viewRef = useRef(null)
     const [editorState, setEditorState] = useState(null)
@@ -489,6 +518,20 @@ export default function ComposeEditor({
         applyMark(schema.marks.highlight, { color: e.target.value })
     }, [schema, applyMark])
 
+    const insertTable = useCallback(() => {
+        exec((state, dispatch) => {
+            const { table, table_row, table_header, table_cell } = state.schema.nodes
+            const header = table_row.create(null, [table_header.createAndFill(), table_header.createAndFill()])
+            const row = table_row.create(null, [table_cell.createAndFill(), table_cell.createAndFill()])
+            const transaction = state.tr.replaceSelectionWith(table.create(null, [header, row]))
+            if (!transaction.docChanged) return false
+            const start = transaction.mapping.map(state.selection.from, -1)
+            dispatch(transaction.setSelection(TextSelection.findFrom(transaction.doc.resolve(start), 1, true)
+                || transaction.selection).scrollIntoView())
+            return true
+        })
+    }, [exec])
+
     const handleAlignment = useCallback((align) => {
         exec((state, dispatch) => setAlignment(state, dispatch, align))
     }, [exec])
@@ -658,6 +701,7 @@ export default function ComposeEditor({
     const registerController = editorCtx?.registerController
     const unregisterController = editorCtx?.unregisterController
     const updateSnapshot = editorCtx?.updateSnapshot
+    const focusController = editorCtx?.focusController
 
     /* Register/unregister the controller with the shared context */
     useEffect(() => {
@@ -669,8 +713,8 @@ export default function ComposeEditor({
     /* Keep the external toolbar's snapshot in sync with the editor state */
     useEffect(() => {
         if (!updateSnapshot) return
-        updateSnapshot(snapshot)
-    }, [updateSnapshot, snapshot])
+        updateSnapshot(controller, snapshot)
+    }, [controller, updateSnapshot, snapshot])
 
     return (
         <div className="compose-editor">
@@ -678,13 +722,13 @@ export default function ComposeEditor({
                 <div className="ce-toolbar">
                 {/* Undo / Redo */}
                 <div className="ce-toolbar-group">
-                    <button type="button" onClick={() => exec(undo)} title="Geri Al">↩</button>
-                    <button type="button" onClick={() => exec(redo)} title="Yinele">↪</button>
+                    <button type="button" onClick={() => exec(undo)} title={t('Undo')}><ComposeIcon name="undo" /></button>
+                    <button type="button" onClick={() => exec(redo)} title={t('Redo')}><ComposeIcon name="redo" /></button>
                 </div>
 
                 {/* Font family */}
                 <div className="ce-toolbar-group">
-                    <select value={currentFontFamily} onChange={handleFontFamily} title="Yazı Tipi">
+                    <select value={currentFontFamily} onChange={handleFontFamily} title={t('Font Family')}>
                         <option value="sans-serif">Sans Serif</option>
                         <option value="Arial, sans-serif">Arial</option>
                         <option value="'Aptos', sans-serif">Aptos</option>
@@ -698,7 +742,7 @@ export default function ComposeEditor({
 
                 {/* Font size */}
                 <div className="ce-toolbar-group">
-                    <select value={currentFontSize} onChange={handleFontSize} title="Yazı Boyutu">
+                    <select value={currentFontSize} onChange={handleFontSize} title={t('Font Size')}>
                         <option value="10px">10</option>
                         <option value="11px">11</option>
                         <option value="12px">12</option>
@@ -720,45 +764,71 @@ export default function ComposeEditor({
                         className={isMarkActive(schema.marks.strong) ? 'active' : ''}
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => toggleMarkCmd(schema.marks.strong)}
-                        title="Kalın"
-                    ><b>B</b></button>
+                        title={t('Bold')}
+                    ><ComposeIcon name="bold" /></button>
                     <button type="button"
                         className={isMarkActive(schema.marks.em) ? 'active' : ''}
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => toggleMarkCmd(schema.marks.em)}
-                        title="İtalik"
-                    ><i>I</i></button>
+                        title={t('Italic')}
+                    ><ComposeIcon name="italic" /></button>
                     <button type="button"
                         className={isMarkActive(schema.marks.underline) ? 'active' : ''}
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => toggleMarkCmd(schema.marks.underline)}
-                        title="Altı Çizili"
-                    ><u>U</u></button>
+                        title={t('Underline')}
+                    ><ComposeIcon name="underline" /></button>
                     <button type="button"
                         className={isMarkActive(schema.marks.strikethrough) ? 'active' : ''}
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => toggleMarkCmd(schema.marks.strikethrough)}
-                        title="Üstü Çizili"
-                    ><s>S</s></button>
+                        title={t('Strikethrough')}
+                    ><ComposeIcon name="strike" /></button>
                 </div>
 
                 {/* Text color & Highlight */}
                 <div className="ce-toolbar-group">
-                    <div className="ce-color-wrap">
-                        <button type="button" onMouseDown={(e) => e.preventDefault()} title="Metin Rengi" style={{ color: currentTextColor }}>A</button>
-                        <input type="color" value={currentTextColor} onChange={handleTextColor} title="Metin Rengi" />
-                    </div>
-                    <div className="ce-color-wrap">
-                        <button type="button" onMouseDown={(e) => e.preventDefault()} title="Vurgu Rengi" style={{ backgroundColor: currentHighlight, color: '#333' }}>🖍</button>
-                        <input type="color" value={currentHighlight} onChange={handleHighlight} title="Vurgu Rengi" />
-                    </div>
+                    <label className="ce-color-wrap" title={t('Text Color')}>
+                        <ComposeIcon name="textColor" swatch={currentTextColor} />
+                        <input type="color" value={currentTextColor} onChange={handleTextColor} aria-label={t('Text Color')} />
+                    </label>
+                    <label className="ce-color-wrap" title={t('Highlight Color')}>
+                        <ComposeIcon name="highlight" swatch={currentHighlight} />
+                        <input type="color" value={currentHighlight} onChange={handleHighlight} aria-label={t('Highlight Color')} />
+                    </label>
+                </div>
+
+                <div className="ce-toolbar-group">
+                    <select
+                        aria-label={t('Apply block style')}
+                        value=""
+                        onChange={(e) => {
+                            const style = e.target.value
+                            if (style === 'paragraph' || style === 'code_block') {
+                                exec(setBlockType(schema.nodes[style]))
+                            } else if (style) {
+                                exec(setBlockType(schema.nodes.heading, { level: Number(style) }))
+                            }
+                        }}
+                    >
+                        <option value="" disabled>{t('Block style')}</option>
+                        <option value="paragraph">{t('Paragraph')}</option>
+                        {[1, 2, 3, 4, 5, 6].map((level) => (
+                            <option key={level} value={level}>{t('Heading {{level}}', { level })}</option>
+                        ))}
+                        <option value="code_block">{t('Code block')}</option>
+                    </select>
+                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={insertTable}>
+                        {t('Insert table')}
+                    </button>
                 </div>
 
                 {/* Alignment */}
                 <div className="ce-toolbar-group">
-                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => handleAlignment('left')} title="Sola Hizala">⫷</button>
-                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => handleAlignment('center')} title="Ortala">☰</button>
-                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => handleAlignment('right')} title="Sağa Hizala">⫸</button>
+                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => handleAlignment('left')} title={t('Align Left')}><ComposeIcon name="alignLeft" /></button>
+                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => handleAlignment('center')} title={t('Center')}><ComposeIcon name="alignCenter" /></button>
+                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => handleAlignment('right')} title={t('Align Right')}><ComposeIcon name="alignRight" /></button>
+                    <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => handleAlignment('justify')} title={t('Justify')}>{t('Justify')}</button>
                 </div>
 
                 {/* Lists */}
@@ -766,13 +836,13 @@ export default function ComposeEditor({
                     <button type="button"
                         onClick={() => exec(wrapInList(schema.nodes.ordered_list))}
                         onMouseDown={(e) => e.preventDefault()}
-                        title="Numaralı Liste"
-                    >1.</button>
+                        title={t('Numbered List')}
+                    ><ComposeIcon name="numberedList" /></button>
                     <button type="button"
                         onClick={() => exec(wrapInList(schema.nodes.bullet_list))}
                         onMouseDown={(e) => e.preventDefault()}
-                        title="Madde İşaretli Liste"
-                    >•</button>
+                        title={t('Bullet List')}
+                    ><ComposeIcon name="bulletList" /></button>
                 </div>
 
                 {/* Indent */}
@@ -780,13 +850,13 @@ export default function ComposeEditor({
                     <button type="button"
                         onClick={() => exec(liftListItem(schema.nodes.list_item))}
                         onMouseDown={(e) => e.preventDefault()}
-                        title="Girintiyi Azalt"
-                    >⇤</button>
+                        title={t('Decrease Indent')}
+                    ><ComposeIcon name="outdent" /></button>
                     <button type="button"
                         onClick={() => exec(sinkListItem(schema.nodes.list_item))}
                         onMouseDown={(e) => e.preventDefault()}
-                        title="Girintiyi Artır"
-                    >⇥</button>
+                        title={t('Increase Indent')}
+                    ><ComposeIcon name="indent" /></button>
                 </div>
 
                 {/* Blockquote */}
@@ -794,8 +864,8 @@ export default function ComposeEditor({
                     <button type="button"
                         onClick={() => exec(wrapIn(schema.nodes.blockquote))}
                         onMouseDown={(e) => e.preventDefault()}
-                        title="Alıntı"
-                    >❝</button>
+                        title={t('Quote')}
+                    ><ComposeIcon name="quote" /></button>
                 </div>
 
                 {/* Link */}
@@ -810,8 +880,8 @@ export default function ComposeEditor({
                                 setShowLink(!showLink)
                             }
                         }}
-                        title="Bağlantı Ekle"
-                    >🔗</button>
+                        title={t('Insert Link')}
+                    ><ComposeIcon name="link" /></button>
                     {showLink && (
                         <div className="ce-link-dialog">
                             <input
@@ -824,14 +894,14 @@ export default function ComposeEditor({
                             />
                             <input
                                 type="text"
-                                placeholder="Link başlığı (opsiyonel)"
+                                placeholder={t('Link title (optional)')}
                                 value={linkTitle}
                                 onChange={(e) => setLinkTitle(e.target.value)}
                                 onKeyDown={(e) => e.key === 'Enter' && handleInsertLink()}
                             />
                             <div className="ce-link-dialog-actions">
-                                <button type="button" onClick={() => setShowLink(false)}>İptal</button>
-                                <button type="button" className="primary" onClick={handleInsertLink}>Ekle</button>
+                                <button type="button" onClick={() => setShowLink(false)}>{t('Cancel')}</button>
+                                <button type="button" className="primary" onClick={handleInsertLink}>{t('Add')}</button>
                             </div>
                         </div>
                     )}
@@ -842,8 +912,8 @@ export default function ComposeEditor({
                     <button type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => setShowEmoji(!showEmoji)}
-                        title="Emoji"
-                    >😊</button>
+                        title={t('Emoji')}
+                    ><ComposeIcon name="emoji" /></button>
                     {showEmoji && (
                         <div className="ce-emoji-popup">
                             {EMOJIS.map((emoji) => (
@@ -860,8 +930,8 @@ export default function ComposeEditor({
                     <button type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => exec(clearFormatting)}
-                        title="Biçimlendirmeyi Temizle"
-                    >🧹</button>
+                        title={t('Clear Formatting')}
+                    ><ComposeIcon name="clear" /></button>
                 </div>
 
                 {/* Case change */}
@@ -869,8 +939,8 @@ export default function ComposeEditor({
                     <button type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => exec(changeCaseCommand)}
-                        title="Büyük/Küçük Harf"
-                    >aA</button>
+                        title={t('Change Case')}
+                    ><ComposeIcon name="changeCase" /></button>
                 </div>
 
                 {/* Line spacing */}
@@ -878,8 +948,8 @@ export default function ComposeEditor({
                     <button type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => setShowLineSpacing(!showLineSpacing)}
-                        title="Satır Aralığı"
-                    >⇕</button>
+                        title={t('Line Spacing')}
+                    ><ComposeIcon name="lineSpacing" /></button>
                     {showLineSpacing && (
                         <div className="ce-linespacing-popup">
                             {['1.0', '1.15', '1.4', '1.6', '2.0', '2.5', '3.0'].map((s) => (
@@ -900,14 +970,14 @@ export default function ComposeEditor({
                         className={isMarkActive(schema.marks.subscript) ? 'active' : ''}
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => toggleMarkCmd(schema.marks.subscript)}
-                        title="Alt Simge"
-                    >x₂</button>
+                        title={t('Subscript')}
+                    ><ComposeIcon name="subscript" /></button>
                     <button type="button"
                         className={isMarkActive(schema.marks.superscript) ? 'active' : ''}
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => toggleMarkCmd(schema.marks.superscript)}
-                        title="Üst Simge"
-                    >x²</button>
+                        title={t('Superscript')}
+                    ><ComposeIcon name="superscript" /></button>
                 </div>
 
                 {/* Insert image */}
@@ -915,8 +985,8 @@ export default function ComposeEditor({
                     <button type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={handleInsertImage}
-                        title="Görsel Ekle"
-                    >🖼️</button>
+                        title={t('Insert Image')}
+                    ><ComposeIcon name="image" /></button>
                 </div>
                 </div>
             )}
@@ -925,6 +995,7 @@ export default function ComposeEditor({
             <div
                 className="ce-editor-area"
                 style={{ lineHeight: currentLineSpacing }}
+                onFocus={() => focusController?.(controller)}
                 onClick={() => viewRef.current?.focus()}
             >
                 <div ref={editorRef} />

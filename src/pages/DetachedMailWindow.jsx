@@ -1,5 +1,11 @@
+import CalendarInvitation from '../components/CalendarInvitation.jsx'
+import OfficeAttachmentPreview from '../components/OfficeAttachmentPreview.jsx'
+import MailReadingControls, { useMailReadingSettings } from '../components/MailReadingControls.jsx'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { apiUrl } from '../utils/api'
+import { mailQuery } from '../utils/mailIdentity.js'
+import { getUIPreferences } from '../utils/uiPreferences.js'
 import { normalizeMailboxResponse } from '../utils/mailboxes'
 import ExternalLinkPrompt from '../components/ExternalLinkPrompt.jsx'
 import MailHeadersPanel from '../components/MailHeadersPanel.jsx'
@@ -13,6 +19,7 @@ import {
   setDomainLinkBehavior,
   setLinkClickBehavior,
 } from '../utils/externalLinks.js'
+import { getMailSanitizeOptions } from '../utils/mailRenderOptions.js'
 import {
   buildHeaderFallback,
   buildHeadersFileName,
@@ -20,6 +27,7 @@ import {
   mailHeadersKey,
 } from '../utils/mailHeaders.js'
 import './DashboardPage.css'
+import { invoke } from '@tauri-apps/api/core'
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes === 0) return '0 B'
@@ -43,12 +51,12 @@ function safeParse(json) {
 }
 
 function isLabelMailbox(value) {
-  return /^(Labels|Labels)(\/|$)/i.test((value || '').trim())
+  return /^(Labels|Etiketler|\[Labels\])(\/|$)/i.test((value || '').trim())
 }
 
 function isMoveTargetMailbox(value) {
   const mailbox = (value || '').trim()
-  if (!mailbox || ['Folders', 'Labels', 'Labels'].includes(mailbox)) return false
+  if (!mailbox || ['Folders', 'Etiketler', 'Labels', '[Labels]'].includes(mailbox)) return false
   return !isLabelMailbox(mailbox)
 }
 
@@ -77,6 +85,8 @@ function getDetachedLabelHint() {
 }
 
 export default function DetachedMailWindow({ initialLabel = '' } = {}) {
+  const { t } = useTranslation()
+  const readingSettings = useMailReadingSettings()
   const [windowLabel, setWindowLabel] = useState(() => initialLabel || getDetachedLabelHint())
   const [data, setData] = useState(null)
   const [mailContent, setMailContent] = useState(null)
@@ -225,11 +235,11 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     [folders],
   )
 
-  const patchMail = (patch) => {
+  const patchMail = useCallback((patch) => {
     setData((prev) => (
       prev?.mail ? { ...prev, mail: { ...prev.mail, ...patch } } : prev
     ))
-  }
+  }, [])
 
   const syncPopoverPosition = useCallback((menuRef, setStyle) => {
     const node = menuRef.current
@@ -251,19 +261,29 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     })
   }, [])
 
-  const queueAction = async (actionType, payload = {}) => {
-    if (!accountId || !mail?.id) return
-    await fetch(apiUrl(`/api/offline/${accountId}/actions`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action_type: actionType,
-        target_uid: mail.id,
-        target_folder: mailbox || 'INBOX',
-        payload,
-      }),
-    })
-  }
+  const readHandledRef = useRef(false)
+  const { markAsReadDelaySeconds } = getUIPreferences(accountId)
+  const queueAction = useCallback(async (actionType, payload = {}, showError = true) => {
+    if (!accountId || !mail?.id) return false
+    try {
+      const response = await fetch(apiUrl(`/api/offline/${accountId}/actions`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action_type: actionType,
+          target_uid: mail.id,
+          target_folder: mailbox || 'INBOX',
+          uid_validity: mail.uid_validity ?? 0,
+          payload,
+        }),
+      })
+      if (response.ok) return true
+    } catch {
+      // Keep the current message visible if the action could not be queued.
+    }
+    if (showError) window.alert(t('Could not queue {{count}} message actions.', { count: 1 }))
+    return false
+  }, [accountId, mail?.id, mail?.uid_validity, mailbox, t])
 
   useEffect(() => {
     document.body.style.padding = '0'
@@ -298,7 +318,6 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     let active = true
     const fetchData = async () => {
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         const json = await invoke('get_mail_window_data', { label: windowLabel })
         if (!active) return
         if (json) {
@@ -324,7 +343,7 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     }, 20000)
     setLoading(true)
     setError('')
-    const mailboxParam = mailbox ? `?mailbox=${encodeURIComponent(mailbox)}` : ''
+    const mailboxParam = `?${mailQuery(mailbox, mail.uid_validity)}`
     const fetchContent = async () => {
       const primaryPath = preferOffline
         ? `/api/offline/${accountId}/local-content/${mail.id}${mailboxParam}`
@@ -405,9 +424,14 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
   }, [accountId])
 
   useEffect(() => {
-    if (!mail?.id || mail.seen === true || loading) return
-    queueAction('mark_read').then(() => patchMail({ seen: true })).catch(() => {})
-  }, [loading, mail?.id, mail?.seen])
+    if (isImported || !mailContent || mail?.seen === true || !(mail?.uid_validity > 0) || loading || readHandledRef.current) return
+    const timer = window.setTimeout(async () => {
+      if (readHandledRef.current) return
+      readHandledRef.current = true
+      if (await queueAction('mark_read', {}, false)) patchMail({ seen: true })
+    }, markAsReadDelaySeconds * 1000)
+    return () => window.clearTimeout(timer)
+  }, [isImported, loading, mail?.seen, mail?.uid_validity, mailContent, markAsReadDelaySeconds, patchMail, queueAction])
 
   useEffect(() => {
     if (!isMoveMenuOpen) {
@@ -436,7 +460,6 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
 
   const closeWindow = async () => {
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       if (!windowLabel) {
         window.close()
         return
@@ -464,7 +487,20 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     }
   }
 
-  const openMailto = (params) => {
+  const openMailto = async (params) => {
+    if (data.accountEmail && String(accountId) !== localStorage.getItem('current_account_id')) {
+      try {
+        const source = 'reply'
+        const draft = { ...params, plainBody: params.body || '', from: data.accountEmail }
+        await invoke('open_compose_window', {
+          label: `compose-${crypto.randomUUID()}`,
+          composeDataJson: JSON.stringify({ accountId, accountEmail: data.accountEmail, source, draft }),
+        })
+      } catch (error) {
+        window.alert(error.message || t('Could not open the message.'))
+      }
+      return
+    }
     const search = new URLSearchParams()
     Object.entries(params).forEach(([key, value]) => {
       if (value) search.set(key, value)
@@ -489,12 +525,12 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     const safeMailbox = mailbox || 'INBOX'
     const candidates = preferOffline
       ? [
-        `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(safeMailbox)}`,
-        `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(safeMailbox)}`,
+        `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?${mailQuery(safeMailbox, mail?.uid_validity)}`,
+        `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?${mailQuery(safeMailbox, mail?.uid_validity)}`,
       ]
       : [
-        `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(safeMailbox)}`,
-        `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(safeMailbox)}`,
+        `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?${mailQuery(safeMailbox, mail?.uid_validity)}`,
+        `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?${mailQuery(safeMailbox, mail?.uid_validity)}`,
       ]
 
     for (const endpoint of candidates) {
@@ -507,7 +543,7 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
       }
     }
     return null
-  }, [accountId, isImported, mail?.id, mailbox, preferOffline])
+  }, [accountId, isImported, mail?.id, mail?.uid_validity, mailbox, preferOffline])
 
   const openHeadersPanel = useCallback(async () => {
     if (!mail) return
@@ -583,8 +619,8 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     const path = preferOffline
       ? `/api/offline/${accountId}/local-content/${encodeURIComponent(uid)}/attachments/${attachmentId}`
       : `/api/mail/${accountId}/content/${encodeURIComponent(uid)}/attachments/${attachmentId}`
-    return apiUrl(`${path}?mailbox=${encodeURIComponent(safeMailbox)}`)
-  }, [accountId, mailbox, preferOffline])
+    return apiUrl(`${path}?${mailQuery(safeMailbox, mail?.uid_validity)}`)
+  }, [accountId, mail?.uid_validity, mailbox, preferOffline])
 
   const buildQuotedBody = () => {
     const body = mailContent?.plain_body || '(No content)'
@@ -600,14 +636,12 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
 
   const handleDelete = async () => {
     if (isImported) return
-    await queueAction('delete')
-    closeWindow()
+    if (await queueAction('delete')) closeWindow()
   }
 
   const handleMove = async (destination) => {
     if (isImported) return
-    await queueAction('move', { destination })
-    closeWindow()
+    if (await queueAction('move', { destination })) closeWindow()
   }
 
   const handleReply = () => {
@@ -633,21 +667,19 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
     const current = Array.isArray(mail?.labels) ? mail.labels : []
     const input = window.prompt('Labels (comma separated)', current.join(', '))
     if (!input) return
-    const labels = input.split(',').map((s) => s.trim()).filter(Boolean)
-    if (labels.length === 0) return
-    try {
-      await queueAction('label', { labels })
-      patchMail({ labels: Array.from(new Set([...(current || []), ...labels])) })
-    } catch {
-      // ignore
+    const labels = [...current]
+    for (const label of input.split(',').map((value) => value.trim()).filter(Boolean)) {
+      if (labels.some((value) => value.toLowerCase() === label.toLowerCase())) continue
+      if (await queueAction('label_add', { label })) labels.push(label)
     }
+    patchMail({ labels })
   }
 
   const handleReadToggle = async () => {
     if (isImported) return
     const nextSeen = mail?.seen !== true
-    await queueAction(nextSeen ? 'mark_read' : 'mark_unread')
-    patchMail({ seen: nextSeen })
+    readHandledRef.current = true
+    if (await queueAction(nextSeen ? 'mark_read' : 'mark_unread')) patchMail({ seen: nextSeen })
   }
 
   const handleCreateFolderAndMove = async () => {
@@ -787,7 +819,8 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
               <div className="db-empty-text">{error}</div>
             </div>
           ) : (
-            <div className="db-mail-content">
+            <div className="db-mail-content" style={readingSettings.style}>
+                <MailReadingControls settings={readingSettings} />
               <div className="db-mail-content-header">
                 <div className="db-mail-content-subject">{subject}</div>
               </div>
@@ -810,8 +843,8 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
                     key={mail?.id}
                     ref={iframeRef}
                     title="mail-content"
-                    sandbox="allow-same-origin allow-scripts"
-                    srcDoc={sanitizeMailHtml(mailContent.html_body)}
+                    sandbox="allow-same-origin"
+                    srcDoc={sanitizeMailHtml(mailContent.html_body, getMailSanitizeOptions(accountId, t))}
                     onLoad={handleIframeLoad}
                   />
                 </div>
@@ -828,6 +861,8 @@ export default function DetachedMailWindow({ initialLabel = '' } = {}) {
                           <span className="db-attachments__name">{at.filename}</span>
                           <span className="db-attachments__meta">{at.content_type} · {formatBytes(at.size)}</span>
                         </div>
+                        <OfficeAttachmentPreview name={at.filename} base64={at.data_base64} href={isImported ? undefined : attachmentHref(mailContent.id, at.id)} />
+                        <CalendarInvitation attachment={at} href={isImported ? undefined : attachmentHref(mailContent.id, at.id)} accountId={accountId} email={data?.accountEmail} />
                         {isImported || at.data_base64 ? (
                           <button
                             type="button"

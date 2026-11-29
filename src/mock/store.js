@@ -33,7 +33,12 @@ function createStore() {
     roles: { ...MAILBOX_ROLES },
 
     // { mailbox, preview, content } — the mailbox field is what moves.
-    mails: clone(MAILS),
+    mails: clone(MAILS).map((mail) => ({
+      ...mail,
+      preview: { ...mail.preview, uid_validity: 1 },
+      content: { ...mail.content, uid_validity: 1 },
+    })),
+    scheduled: [],
 
     contacts: CONTACTS.map((card) => ({
       id: id(),
@@ -68,6 +73,8 @@ function createStore() {
     },
     securitySettings: { data_encrypted: true },
     calendarBackend: 'local',
+    tasksBackend: 'local',
+    contactsBackend: 'local',
 
     // Queued offline actions are counted but never actually flushed anywhere.
     queueDepth: 0,

@@ -12,12 +12,15 @@ export function OfflineSyncProvider({ children }) {
   const [smtpReachable, setSmtpReachable] = useState(false)
   const [syncState, setSyncState] = useState('idle')
   const [queueDepth, setQueueDepth] = useState(0)
+  const [retryableFailures, setRetryableFailures] = useState(0)
+  const [stoppedActions, setStoppedActions] = useState(0)
   const [lastSyncAt, setLastSyncAt] = useState(null)
   const [lastError, setLastError] = useState(null)
+  const [keyringBlocked, setKeyringBlocked] = useState(false)
   const [transfer, setTransfer] = useState(null)
-  const lastFlushAtRef = useRef(0)
+  const activeAccountIdRef = useRef(activeAccountId)
+  const statusRequestIdRef = useRef(0)
   const pollInFlightRef = useRef(false)
-  const lastSyncAttemptAtRef = useRef(0)
 
   useEffect(() => {
     const onOnline = () => setNetworkOnline(true)
@@ -33,28 +36,42 @@ export function OfflineSyncProvider({ children }) {
   useEffect(() => {
     const onSessionChanged = (event) => {
       const next = event?.detail?.accountId
-      setActiveAccountId(next ? next.toString() : null)
+      activeAccountIdRef.current = next ? next.toString() : null
+      statusRequestIdRef.current += 1
+      setRetryableFailures(0)
+      setStoppedActions(0)
+      setLastError(null)
+      setKeyringBlocked(false)
+      setTransfer(null)
+      setActiveAccountId(activeAccountIdRef.current)
     }
     window.addEventListener('guvercin-account-session-changed', onSessionChanged)
     return () => window.removeEventListener('guvercin-account-session-changed', onSessionChanged)
   }, [])
 
   const refreshStatus = useCallback(async (accountId) => {
-    if (!accountId) return
+    if (!accountId || (activeAccountIdRef.current && String(accountId) !== activeAccountIdRef.current)) return null
+    const requestId = ++statusRequestIdRef.current
+    let blockedByKeyring = false
     try {
       const response = await fetch(apiUrl(`/api/offline/${accountId}/status`), { cache: 'no-store' })
       if (!response.ok) {
+        blockedByKeyring = response.status === 428 || response.status === 403
         throw new Error('Status endpoint failed')
       }
       const data = await response.json()
+      if (requestId !== statusRequestIdRef.current) return null
       
       setBackendReachable(prev => prev === !!data.backend_reachable ? prev : !!data.backend_reachable)
       setImapReachable(prev => prev === !!data.imap_reachable ? prev : !!data.imap_reachable)
       setSmtpReachable(prev => prev === !!data.smtp_reachable ? prev : !!data.smtp_reachable)
       setSyncState(prev => prev === (data.sync_state || 'idle') ? prev : (data.sync_state || 'idle'))
+      setRetryableFailures(Number(data.retryable_failures || 0))
+      setStoppedActions(Number(data.stopped_actions || 0))
       setQueueDepth(prev => prev === Number(data.queue_depth || 0) ? prev : Number(data.queue_depth || 0))
       setLastSyncAt(prev => prev === (data.last_sync_at || null) ? prev : (data.last_sync_at || null))
       setLastError(prev => prev === (data.last_error || null) ? prev : (data.last_error || null))
+      setKeyringBlocked(false)
       
       setTransfer(prev => {
          const next = data.transfer || null
@@ -65,11 +82,13 @@ export function OfflineSyncProvider({ children }) {
 
       return data
     } catch (err) {
+      if (requestId !== statusRequestIdRef.current) return null
       setBackendReachable(false)
       setImapReachable(false)
       setSmtpReachable(false)
       setSyncState('offline')
-      setLastError(err?.message || 'Unable to reach backend')
+      setLastError(blockedByKeyring ? null : err?.message || 'Unable to reach backend')
+      setKeyringBlocked(blockedByKeyring)
       setTransfer(null)
       return null
     }
@@ -79,7 +98,7 @@ export function OfflineSyncProvider({ children }) {
     if (!accountId) return false
     try {
       const res = await fetch(apiUrl(`/api/offline/${accountId}/sync-now`), { method: 'POST' })
-      return res.ok
+      return res.ok && (await res.json())?.status === 'ok'
     } catch {
       return false
     }
@@ -88,10 +107,7 @@ export function OfflineSyncProvider({ children }) {
   const flushQueue = useCallback(async (accountId) => {
     if (!accountId) return
     try {
-      const ok = await runSyncNow(accountId)
-      if (ok) {
-        lastFlushAtRef.current = Date.now()
-      }
+      await runSyncNow(accountId)
       await refreshStatus(accountId)
     } catch {
 
@@ -116,34 +132,12 @@ export function OfflineSyncProvider({ children }) {
     const accountId = activeAccountId
     if (!accountId) return
     const STATUS_POLL_INTERVAL_MS = 1_000
-    const SYNC_COOLDOWN_MS = 15_000
-    const STALE_FLUSH_MS = 2 * 60_000
 
     const pollOnce = async () => {
       if (pollInFlightRef.current) return
       pollInFlightRef.current = true
       try {
-        const data = await refreshStatus(accountId)
-        const depth = Number(data?.queue_depth || 0)
-        const lastFlushAt = lastFlushAtRef.current
-        const isStale = lastFlushAt > 0 && Date.now() - lastFlushAt > STALE_FLUSH_MS
-        const cooldownOk = Date.now() - lastSyncAttemptAtRef.current >= SYNC_COOLDOWN_MS
-
-        // Consider the server reported last_sync_at stale if absent or older than STALE_FLUSH_MS.
-        let lastSyncAtMs = 0
-        if (data?.last_sync_at) {
-          const parsed = Date.parse(data.last_sync_at)
-          if (!Number.isNaN(parsed)) lastSyncAtMs = parsed
-        }
-        const lastSyncStale = lastSyncAtMs === 0 || (Date.now() - lastSyncAtMs > STALE_FLUSH_MS)
-
-        const shouldFlush = networkOnline && cooldownOk && (depth > 0 || isStale || (data?.imap_reachable && lastSyncStale))
-        if (shouldFlush) {
-          lastSyncAttemptAtRef.current = Date.now()
-          const ok = await runSyncNow(accountId)
-          if (ok) lastFlushAtRef.current = Date.now()
-          await refreshStatus(accountId)
-        }
+        await refreshStatus(accountId)
       } finally {
         pollInFlightRef.current = false
       }
@@ -152,7 +146,7 @@ export function OfflineSyncProvider({ children }) {
     pollOnce()
     const timer = setInterval(pollOnce, STATUS_POLL_INTERVAL_MS)
     return () => clearInterval(timer)
-  }, [activeAccountId, networkOnline, refreshStatus, runSyncNow])
+  }, [activeAccountId, refreshStatus])
 
   useEffect(() => {
     const accountId = activeAccountId
@@ -177,8 +171,11 @@ export function OfflineSyncProvider({ children }) {
       remoteMailAvailable,
       syncState,
       queueDepth,
+      retryableFailures,
+      stoppedActions,
       lastSyncAt,
       lastError,
+      keyringBlocked,
       transfer,
       refreshStatus,
       flushQueue,
@@ -191,8 +188,11 @@ export function OfflineSyncProvider({ children }) {
       remoteMailAvailable,
       syncState,
       queueDepth,
+      retryableFailures,
+      stoppedActions,
       lastSyncAt,
       lastError,
+      keyringBlocked,
       transfer,
       refreshStatus,
       flushQueue,

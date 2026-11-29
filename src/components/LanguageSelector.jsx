@@ -1,3 +1,4 @@
+import { changeLanguage } from '../i18n.js'
 import { useState, useMemo, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import './LanguageSelector.css'
@@ -123,7 +124,7 @@ export default function LanguageSelector() {
     const handleSelect = (code) => {
         localStorage.setItem('temp_language', code)
         localStorage.setItem('language', code)
-        i18n.changeLanguage(code)
+        void changeLanguage(code)
         setIsOpen(false)
         setSearchQuery('')
     }

@@ -1,23 +1,29 @@
-import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react'
+import DemoBadge from '../mock/DemoBadge.jsx'
+import CalendarInvitation from '../components/CalendarInvitation.jsx'
+import OfficeAttachmentPreview from '../components/OfficeAttachmentPreview.jsx'
+import { buildSpamModel, isLikelySpam, MAX_SPAM_EXAMPLES, spamFeatures } from '../utils/spamModel.js'
+import UnifiedInbox from '../components/UnifiedInbox.jsx'
+import MailReadingControls, { useMailReadingSettings } from '../components/MailReadingControls.jsx'
+import React, { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { apiUrl, getApiBaseUrl } from '../utils/api'
+import { apiUrl } from '../utils/api'
 import {
     normalizeMailboxResponse,
-    dedupeStringsCaseInsensitive,
     indexInOrderIgnoreCase,
     defaultMailboxSidebarPriority,
 } from '../utils/mailboxes'
 import { useOfflineSync } from '../context/OfflineSyncContext.jsx'
-import { useTheme } from '../context/ThemeContext.jsx'
 import Avatar from '../components/Avatar.jsx'
 import ComposeMailContent from '../components/ComposeMailContent.jsx'
 import ComposeFormatTools from '../components/ComposeFormatTools.jsx'
 import { ComposeEditorProvider } from '../context/ComposeEditorContext.jsx'
 import MailHeadersPanel from '../components/MailHeadersPanel.jsx'
-import ContactsSection from '../components/ContactsSection.jsx'
-import CalendarSection from '../components/CalendarSection.jsx'
-import TodoSection from '../components/TodoSection.jsx'
+// The non-mail sections and the settings overlay are each mounted only when the
+// user opens them, so they are split out of the dashboard bundle.
+const ContactsSection = lazy(() => import('../components/ContactsSection.jsx'))
+const CalendarSection = lazy(() => import('../components/CalendarSection.jsx'))
+const TodoSection = lazy(() => import('../components/TodoSection.jsx'))
 import {
     buildDraftSavePayload,
     getComposeTitle,
@@ -26,6 +32,7 @@ import {
     normalizeComposeDraft,
     parseComposeBody,
     parseComposeRecipients,
+    closeLinkedDraftEditors,
 } from '../utils/compose.js'
 import { queueComposeSend } from '../utils/composeSend.js'
 import { getActiveComboMap, matchShortcut } from '../utils/keyboardShortcuts.js'
@@ -36,6 +43,7 @@ import {
     autoCcRecipients,
 } from '../utils/composeSettings.js'
 import { buildThreads } from '../utils/threading.js'
+import { getUIPreferences } from '../utils/uiPreferences.js'
 import ExternalLinkPrompt from '../components/ExternalLinkPrompt.jsx'
 import {
     copyTextToClipboard,
@@ -47,6 +55,7 @@ import {
     setDomainLinkBehavior,
     setLinkClickBehavior,
 } from '../utils/externalLinks.js'
+import { getMailSanitizeOptions } from '../utils/mailRenderOptions.js'
 import {
     buildHeaderFallback,
     buildHeadersFileName,
@@ -57,8 +66,11 @@ import { clearAccountSession } from '../utils/accountStorage.js'
 import { subscribeMailto, requestNewCompose } from '../utils/mailtoInbox.js'
 import { subscribeNavigate, requestNewEvent, requestNewTask } from '../utils/crossLinks.js'
 import { subscribeEml } from '../utils/emlInbox.js'
-import { notifyNewMail, setUnreadBadge, subscribeNotificationOpen, dismissNotificationForMail } from '../utils/notifications.js'
-import { getNotificationSettings, shouldNotifyForMail } from '../utils/notificationSettings.js'
+import { currentPlatform, notifyMailSync, notifyNewMail, notifyReminder, setUnreadBadge, subscribeNotificationOpen, dismissNotificationForMail } from '../utils/notifications.js'
+import { getGeneralSettings } from '../utils/generalSettings.js'
+import { dedupeMailboxes, mailboxIdentity, mailKey, mailQuery, sameMail, queueMailActions } from '../utils/mailIdentity.js'
+import { getNotificationSettings, isWithinQuietHours, shouldNotifyForMail } from '../utils/notificationSettings.js'
+import { readSnoozedMail } from '../utils/snoozedMail.js'
 import {
     isDefaultMailClient,
     setAsDefaultMailClient,
@@ -67,9 +79,8 @@ import {
 } from '../utils/defaultMailClient.js'
 import { saveWindowPreferences, markAuthenticationComplete, shouldUseFullscreen } from '../utils/windowPreferences.js'
 import './DashboardPage.css'
-import SettingsPage from './SettingsPage.jsx'
-// Demo build only — see src/mock/.
-import DemoBadge from '../mock/DemoBadge.jsx'
+const SettingsPage = lazy(() => import('./SettingsPage.jsx'))
+import { invoke } from '@tauri-apps/api/core'
 
 const EMPTY_OBJECT = Object.freeze({})
 const TOOLBAR_STYLE_DEFAULT = 'icon_text_small'
@@ -123,7 +134,26 @@ function resizeIframeToContent(iframe) {
     }
 }
 
-function ResizableHtmlIframe({ html, title, onLinkClick }) {
+function MarkOpenThreadMessageRead({ mail, mailId, delaySeconds, markSeen }) {
+    const handled = useRef(false)
+    const seen = mail.seen === true
+    const uidValidity = mail.uid_validity
+
+    useEffect(() => {
+        if (seen) handled.current = true
+        if (handled.current || !mailId || !(uidValidity > 0)) return
+        const timer = window.setTimeout(() => {
+            handled.current = true
+            void markSeen([mailId], true, uidValidity)
+        }, delaySeconds * 1000)
+        return () => window.clearTimeout(timer)
+    }, [delaySeconds, mailId, markSeen, seen, uidValidity])
+
+    return null
+}
+
+function ResizableHtmlIframe({ html, title, onLinkClick, accountId }) {
+    const { t } = useTranslation()
     const ref = useRef(null)
 
     useEffect(() => {
@@ -156,15 +186,15 @@ function ResizableHtmlIframe({ html, title, onLinkClick }) {
             window.setTimeout(handleResize, 250)
         }
 
-        iframe.srcdoc = sanitizeMailHtml(html) || ''
+        iframe.srcdoc = sanitizeMailHtml(html, getMailSanitizeOptions(accountId, t)) || ''
         window.setTimeout(handleResize, 50)
         return () => {
             if (iframe) iframe.onload = null
             if (disposeLinks) disposeLinks()
         }
-    }, [html, onLinkClick])
+    }, [html, onLinkClick, accountId, t])
 
-    return <iframe ref={ref} title={title} sandbox="allow-same-origin allow-scripts" />
+    return <iframe ref={ref} title={title} sandbox="allow-same-origin" />
 }
 
 const SubmenuBar = ({ children, submenuScrollRef, submenuMoreRef, submenuVisibleCount, setSubmenuVisibleCount }) => {
@@ -356,7 +386,7 @@ function folderInfo(name, role) {
     const clean = name
         .replace(/^Folders\//i, '')
         .replace(/^Labels\//i, '')
-        .replace(/^Labels\//i, '')
+        .replace(/^Etiketler\//i, '')
         .replace(/^\[Labels\]\//i, '')
     // Show only the leaf segment; the parent hierarchy (e.g. "[Gmail]/") is
     // already conveyed by the tree indentation, so repeating it is noise.
@@ -379,11 +409,11 @@ function formatBytes(bytes) {
     return `${bytes.toFixed(1)} ${units[index]}`
 }
 
-function attachmentUrl(accountId, uid, attachmentId, mailbox, online) {
+function attachmentUrl(accountId, uid, attachmentId, mailbox, online, uidValidity) {
     const path = online
         ? `/api/mail/${accountId}/content/${encodeURIComponent(uid)}/attachments/${attachmentId}`
         : `/api/offline/${accountId}/local-content/${encodeURIComponent(uid)}/attachments/${attachmentId}`
-    return apiUrl(`${path}?mailbox=${encodeURIComponent(mailbox)}`)
+    return apiUrl(`${path}?${mailQuery(mailbox, uidValidity)}`)
 }
 
 function systemHour12Preference() {
@@ -424,6 +454,7 @@ function CollapsedTab({ label, title, onClick }) {
 const MAIL_FILTER_OPTIONS = [
     { key: 'all', label: 'All', icon: <img src="/img/icons/all-mails.svg" alt="All" className="svg-icon-inline" /> },
     { key: 'unread', label: 'Unread', icon: <img src="/img/icons/unreaed.svg" alt="Unread" className="svg-icon-inline" /> },
+    { key: 'suspectedSpam', label: 'Suspected spam', icon: <img src="/img/icons/spambox.svg" alt="" className="svg-icon-inline" /> },
     { key: 'toMe', label: 'To me', icon: <img src="/img/icons/arrow-no-tail.svg" alt="To me" className="svg-icon-inline" /> },
 ]
 
@@ -474,11 +505,11 @@ function getSortDirectionLabel(sortBy, direction) {
 }
 
 function isLabelMailbox(value) {
-    return /^(Labels|\[Labels\])(\/|$)/i.test((value || '').trim())
+    return /^(Labels|Etiketler|\[Labels\])(\/|$)/i.test((value || '').trim())
 }
 
 function isMailboxSectionRoot(value) {
-    return ['Folders', 'Labels'].includes((value || '').trim())
+    return ['Folders', 'Labels', 'Etiketler', '[Labels]'].includes((value || '').trim())
 }
 
 function isMoveTargetMailbox(value) {
@@ -487,55 +518,33 @@ function isMoveTargetMailbox(value) {
     return !isLabelMailbox(mailbox)
 }
 
+async function fetchMessageContent(accountId, mail, mailbox, canUseRemoteMail, signal) {
+    const query = `${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`
+    const options = { cache: 'no-store', signal }
+    let response = await fetch(apiUrl(`/api/offline/${accountId}/local-content/${query}`), options)
+    if (!response.ok && canUseRemoteMail) {
+        response = await fetch(apiUrl(`/api/mail/${accountId}/content/${query}`), options)
+    }
+    return response.ok ? response.json() : null
+}
+
 const MAIL_IDS_DRAG_MIME = 'application/x-guvercin-mail-ids'
 
 function parseDraggedMailIds(dataTransfer) {
-    if (!dataTransfer) return []
-
-    const normalizeIds = (ids) => Array.from(new Set(
-        (ids || [])
-            .map((id) => (id == null ? '' : String(id)).trim())
-            .filter(Boolean),
-    ))
-
-    const parseJsonPayload = (value) => {
-        try {
-            const parsed = JSON.parse(value)
-            if (!Array.isArray(parsed?.ids)) return []
-            return normalizeIds(parsed.ids)
-        } catch {
-            return []
-        }
+    try {
+        const { ids } = JSON.parse(dataTransfer.getData(MAIL_IDS_DRAG_MIME))
+        return Array.isArray(ids) ? [...new Set(ids.filter((id) => typeof id === 'string'))] : []
+    } catch {
+        return []
     }
-
-    const mimeValue = (() => {
-        try {
-            return dataTransfer.getData(MAIL_IDS_DRAG_MIME)
-        } catch {
-            return ''
-        }
-    })()
-    const fromMime = mimeValue ? parseJsonPayload(mimeValue) : []
-    if (fromMime.length > 0) return fromMime
-
-    const plainValue = (() => {
-        try {
-            return (dataTransfer.getData('text/plain') || '').trim()
-        } catch {
-            return ''
-        }
-    })()
-    if (!plainValue) return []
-
-    return normalizeIds(plainValue.split(',').map((part) => part.trim()))
 }
 
-const LABEL_NAMESPACE_ROOTS = ['Labels', '[Labels]']
+const LABEL_NAMESPACE_ROOTS = ['Labels', 'Etiketler', '[Labels]']
 
 function stripLabelMailboxNamespace(value) {
     return (value || '')
         .trim()
-        .replace(/^Labels\//i, '')
+        .replace(/^(Labels|Etiketler)\//i, '')
         .replace(/^\[Labels\]\//i, '')
 }
 
@@ -600,7 +609,7 @@ function createDefaultAdvancedSearchDraft() {
 
 function buildAdvancedSearchPayload(draft) {
     const readStatus = ['all', 'read', 'unread'].includes(draft?.readStatus) ? draft.readStatus : 'all'
-    const mailboxes = dedupeStringsCaseInsensitive(draft?.mailboxes)
+    const mailboxes = dedupeMailboxes(draft?.mailboxes)
     const scope = draft?.scope === 'mailboxes' && mailboxes.length > 0 ? 'mailboxes' : 'all'
 
     const normalizeField = (value) => {
@@ -1016,10 +1025,7 @@ async function saveBlobWithPicker(blob, options) {
     const { suggestedName, types } = options
 
     try {
-        const [{ save }, { invoke }] = await Promise.all([
-            import('@tauri-apps/plugin-dialog'),
-            import('@tauri-apps/api/core'),
-        ])
+        const { save } = await import('@tauri-apps/plugin-dialog')
         const filters = Array.isArray(types)
             ? types.map((entry) => ({
                 name: entry.description || 'File',
@@ -1073,6 +1079,7 @@ async function saveBlobWithPicker(blob, options) {
 function printMailHtml(html) {
     return new Promise((resolve, reject) => {
         const frame = document.createElement('iframe')
+        frame.setAttribute('sandbox', 'allow-same-origin allow-modals')
         frame.style.position = 'fixed'
         frame.style.right = '0'
         frame.style.bottom = '0'
@@ -1120,7 +1127,7 @@ function printMailHtml(html) {
         }
 
         document.body.appendChild(frame)
-        frame.srcdoc = html
+        frame.srcdoc = sanitizeMailHtml(html, { forPrint: true })
     })
 }
 
@@ -1140,6 +1147,7 @@ async function buildVisualPdfBytesFromHtml(html, { accountId } = {}) {
     frame.style.border = '0'
     frame.style.background = 'white'
     frame.setAttribute('aria-hidden', 'true')
+    frame.setAttribute('sandbox', 'allow-same-origin')
 
     const cleanup = () => {
         window.setTimeout(() => frame.remove(), 200)
@@ -1154,7 +1162,7 @@ async function buildVisualPdfBytesFromHtml(html, { accountId } = {}) {
     })
 
     document.body.appendChild(frame)
-    frame.srcdoc = html
+    frame.srcdoc = sanitizeMailHtml(html, { accountId, forPrint: true })
     await awaitLoad()
 
     const doc = frame.contentDocument
@@ -1163,23 +1171,12 @@ async function buildVisualPdfBytesFromHtml(html, { accountId } = {}) {
         throw new Error('HTML render failed.')
     }
 
-    if (accountId) {
-        const imgs = Array.from(doc.querySelectorAll('img'))
-        imgs.forEach((img) => {
-            const src = `${img.getAttribute('src') || ''}`.trim()
-            if (/^https?:\/\//i.test(src)) {
-                img.setAttribute('crossorigin', 'anonymous')
-                img.src = apiUrl(`/api/mail/${accountId}/proxy-image?url=${encodeURIComponent(src)}`)
-            }
-        })
-    }
-
     const images = Array.from(doc.images || [])
     const awaitImages = async () => {
         const start = Date.now()
         await Promise.all(images.map((img) => new Promise((resolve) => {
             if (!img) return resolve()
-            if (img.complete && img.naturalWidth > 0) return resolve()
+            if (img.complete || !img.hasAttribute('src')) return resolve()
             const done = () => {
                 img.removeEventListener('load', done)
                 img.removeEventListener('error', done)
@@ -1263,6 +1260,54 @@ async function buildVisualPdfBytesFromHtml(html, { accountId } = {}) {
     }
 }
 
+function useSnoozedMail(accountId, t) {
+    const snoozeKey = `snoozed_mail_${accountId}`
+    const [snoozeState, setSnoozeState] = useState(null)
+    const snoozedMessages = useMemo(() => {
+        if (snoozeState?.key === snoozeKey) return snoozeState.entries
+        return readSnoozedMail(accountId)
+    }, [accountId, snoozeKey, snoozeState])
+    const [snoozeClock, setSnoozeClock] = useState(null)
+    useEffect(() => {
+        setSnoozeClock({ key: snoozeKey, now: Date.now() })
+    }, [snoozeKey])
+    const activeSnoozes = useMemo(() => snoozeClock?.key === snoozeKey
+        ? snoozedMessages.filter(({ until }) => until > snoozeClock.now) : [],
+        [snoozedMessages, snoozeClock, snoozeKey])
+    useEffect(() => {
+        if (!accountId || !activeSnoozes.length) return
+        const next = Math.min(...activeSnoozes.map(({ until }) => until))
+        const timer = window.setTimeout(() => {
+            const now = Date.now()
+            const prefs = getNotificationSettings(accountId)
+            if (prefs.enabled && !isWithinQuietHours(prefs)) {
+                for (const entry of activeSnoozes.filter(({ until }) => until <= now)) {
+                    void notifyReminder({
+                        kind: 'snooze',
+                        title: t('Snoozed message returned'),
+                        body: prefs.showPreview ? entry.subject : '',
+                        sound: prefs.soundMode !== 'none',
+                    })
+                }
+            }
+            setSnoozeClock({ key: snoozeKey, now })
+        }, Math.min(2_147_483_647, Math.max(1, next - Date.now())))
+        return () => window.clearTimeout(timer)
+    }, [accountId, activeSnoozes, snoozeKey, t])
+    const saveSnoozes = (entries) => {
+        try {
+            localStorage.setItem(snoozeKey, JSON.stringify(entries))
+            setSnoozeState({ key: snoozeKey, entries })
+            setSnoozeClock({ key: snoozeKey, now: Date.now() })
+            return true
+        } catch {
+            window.alert(t('Could not save the snooze.'))
+            return false
+        }
+    }
+    return { activeSnoozes, saveSnoozes }
+}
+
 const DashboardPage = () => {
     const { t } = useTranslation()
     const navigate = useNavigate()
@@ -1275,27 +1320,40 @@ const DashboardPage = () => {
         smtpReachable,
         remoteMailAvailable,
         queueDepth,
+        retryableFailures,
+        stoppedActions,
         syncState,
         lastSyncAt,
         lastError,
+        keyringBlocked,
         transfer,
         refreshStatus,
         flushQueue,
     } = useOfflineSync()
-
-    const {
-        themeMode,
-        themeName,
-        availableThemes,
-        refreshThemes,
-        setThemeMode,
-        setThemeName,
-    } = useTheme()
+    const keyringHelp = keyringBlocked && t(currentPlatform() === 'linux'
+        ? 'Start or unlock your system keyring (Secret Service) to open your encrypted mail.'
+        : 'Unlock your system keyring to open your encrypted mail.')
+    const syncSummary = keyringHelp || (!networkOnline
+        ? t('Offline. Check your internet connection.')
+        : /auth|credential|token|password/i.test(lastError || '')
+            ? t('Sign in to your account again.')
+            : !backendReachable || !imapReachable
+                ? t('Mail server connection unavailable. Check account settings or reconnect.')
+                : syncState === 'syncing'
+                    ? t('{{count}} messages are syncing.', { count: queueDepth || 1 })
+                    : queueDepth > 0
+                        ? t('{{count}} messages are waiting to sync.', { count: queueDepth })
+                        : stoppedActions > 0
+                            ? t('Some mail actions could not be synchronized.')
+                            : t('Messages are up to date.'))
 
     const [activeSection, setActiveSection] = useState('mail')
+    const [quickReplyRequested, setQuickReplyRequested] = useState(false)
     // Shared search box for the non-mail workspaces (Contacts / Calendar / Todo).
     // The main navbar search drives this so it searches whatever page you're on.
     const [sectionSearch, setSectionSearch] = useState('')
+    const [compactSearchOpen, setCompactSearchOpen] = useState(false)
+    const compactSearchButton = useRef(null)
     const [appLayout, setAppLayout] = useState({
         top: ['tools', 'main', 'tabs'],
         bottom: [],
@@ -1303,7 +1361,25 @@ const DashboardPage = () => {
         right: []
     })
     const [accountId, setAccountId] = useState(null)
+    const { activeSnoozes, saveSnoozes } = useSnoozedMail(accountId, t)
+    const mailDownload = useRef(null)
+    const downloadingMail = Boolean(transfer?.receiving)
+    useEffect(() => {
+        const previous = mailDownload.current
+        mailDownload.current = backendReachable ? { accountId, downloadingMail } : null
+        if (!accountId || !backendReachable || previous?.accountId !== accountId ||
+            previous.downloadingMail === downloadingMail || !getGeneralSettings().showSyncNotifications) return
+        const preferences = getNotificationSettings(accountId)
+        if (preferences.enabled && !isWithinQuietHours(preferences)) {
+            void notifyMailSync(t(downloadingMail ? 'Mailbox download started' : 'Mailbox download ended'))
+        }
+    }, [accountId, backendReachable, downloadingMail, t])
     const [accountForm, setAccountForm] = useState({})
+    const [outboxOpen, setOutboxOpen] = useState(false)
+    const [outboxResult, setOutboxResult] = useState(null)
+    const outboxEntries = outboxResult?.accountId === accountId ? outboxResult.entries : null
+    const [outboxError, setOutboxError] = useState(false)
+    const outboxDialogRef = useRef(null)
     const [email, setEmail] = useState('')
 
     const [connected, setConnected] = useState(false)
@@ -1322,7 +1398,7 @@ const DashboardPage = () => {
     const [isAdvancedSearchOpen, setIsAdvancedSearchOpen] = useState(false)
     const [advancedSearchDraft, setAdvancedSearchDraft] = useState(() => createDefaultAdvancedSearchDraft())
     const [mails, setMails] = useState([])
-    const [selectedMail, setSelectedMail] = useState(null)
+    const [selectedMail, updateSelectedMail] = useState(null)
     const [mailContent, setMailContent] = useState(null)
     const [loadingMails, setLoadingMails] = useState(false)
     const [loadingContent, setLoadingContent] = useState(false)
@@ -1330,30 +1406,61 @@ const DashboardPage = () => {
     const [perPage, setPerPage] = useState(50)
     const [inlineComposeSession, setInlineComposeSession] = useState(null)
     const [tabs, setTabs] = useState([])
+    useEffect(() => {
+        if (!accountId || typeof BroadcastChannel !== 'function') return
+        const channel = new BroadcastChannel(`guvercin-compose-${accountId}`)
+        channel.onmessage = ({ data }) => {
+            if (data?.type !== 'draft' || !data.fromLinkedEditor || !data.draft?.syncId) return
+            const apply = (session) => session?.draft?.syncId === data.draft.syncId
+                ? { ...session, draft: normalizeComposeDraft({ ...data.draft, composeSurface: session.draft.composeSurface }) }
+                : session
+            setInlineComposeSession(apply)
+            setTabs((previous) => previous.map((tab) => tab.kind === 'compose' ? apply(tab) : tab))
+        }
+        return () => channel.close()
+    }, [accountId])
+
     const [activeTabId, setActiveTabId] = useState(null)
     const [tabContents, setTabContents] = useState({})
-    const [loadingTab, setLoadingTab] = useState(false)
 
     const [accountMenuOpen, setAccountMenuOpen] = useState(false)
     // Notification center: recent new-mail arrivals surfaced by the poller.
     const [notifications, setNotifications] = useState([])
     const [notifOpen, setNotifOpen] = useState(false)
     const [settingsPageOpen, setSettingsPageOpen] = useState(false)
+    const { threadViewEnabled, markAsReadDelaySeconds } = getUIPreferences(accountId)
     const [toolbarStyle, setToolbarStyle] = useState(() => normalizeToolbarStyle(localStorage.getItem('toolbar_style')))
     const [isMailFullscreen, setIsMailFullscreen] = useState(false)
     const [appMenuVisible, setAppMenuVisible] = useState(true)
     const [isSyncing, setIsSyncing] = useState(false)
-    const [isManualRefreshing, setIsManualRefreshing] = useState(false)
     const [actionNotices, setActionNotices] = useState([])
-    const [noticeNow, setNoticeNow] = useState(Date.now())
+
+    const previewRequestRef = useRef(null)
+    const setSelectedMail = useCallback((mail) => {
+        if (typeof mail !== 'function') {
+            previewRequestRef.current?.abort()
+            setLoadingContent(false)
+        }
+        updateSelectedMail(mail)
+    }, [])
+
+    useEffect(() => () => previewRequestRef.current?.abort(), [accountId])
 
     const accountIdRef = useRef(accountId)
     const selectedFolderRef = useRef(selectedFolder)
     const listModeRef = useRef(listMode)
     const backendReachableRef = useRef(false)
-    const remoteMailAvailableRef = useRef(false)
     const mailsRef = useRef(mails)
     const mailLoadRequestIdRef = useRef(0)
+    const cacheListRequestIdRef = useRef(0)
+    const loadedMailboxRef = useRef(null)
+    const searchNetworkOnlineRef = useRef(networkOnline)
+    const searchRequestRef = useRef(null)
+    const activeSearchRef = useRef(activeSearch)
+
+    useEffect(() => {
+        activeSearchRef.current = activeSearch
+    }, [activeSearch])
 
     useEffect(() => {
         accountIdRef.current = accountId
@@ -1370,10 +1477,6 @@ const DashboardPage = () => {
     useEffect(() => {
         backendReachableRef.current = backendReachable
     }, [backendReachable])
-
-    useEffect(() => {
-        remoteMailAvailableRef.current = remoteMailAvailable
-    }, [remoteMailAvailable])
 
     useEffect(() => {
         mailsRef.current = mails
@@ -1424,8 +1527,6 @@ const DashboardPage = () => {
             }
         }
     }, [externalLinkPromptUrl])
-    const syncAbortRef = useRef(null)
-    const isSyncingRef = useRef(false)
     const autoRefreshInFlightRef = useRef(false)
     // New-mail notification tracking: the INBOX mail ids seen on the previous
     // poll, and whether we've completed the first (baseline) poll yet.
@@ -1438,7 +1539,6 @@ const DashboardPage = () => {
     const nextTabId = useRef(0)
     const nextNoticeIdRef = useRef(0)
     const pendingNoticeActionsRef = useRef(new Map())
-    const prevCanUseRemoteMailRef = useRef(false)
     const lastConnectAttemptAtRef = useRef(0)
     const lastMailboxBeforeSearchRef = useRef(null)
     const canUseRemoteMail = backendReachable && networkOnline && (remoteMailAvailable || connected)
@@ -1446,7 +1546,7 @@ const DashboardPage = () => {
     const perPageNum = Math.max(1, Number.parseInt(perPage, 10) || 50)
     const maxPage = Math.max(1, Math.ceil(totalCount / perPageNum))
     const searchMailboxOptions = useMemo(
-        () => dedupeStringsCaseInsensitive(folders).filter((mailbox) => !isMailboxSectionRoot(mailbox)),
+        () => dedupeMailboxes(folders).filter((mailbox) => !isMailboxSectionRoot(mailbox)),
         [folders],
     )
 
@@ -1583,12 +1683,30 @@ const DashboardPage = () => {
         return () => window.removeEventListener('guvercin-shortcuts-changed', reload)
     }, [])
 
+    // Cross-feature navigation: let Contacts/Mail hand work to Calendar/Todo by
+    // switching the active workspace (the target section then drains its own
+    // prefill queue). See utils/crossLinks.js. This has to live here, next to
+    // the activeSection state — subscribing from MailSection threw a
+    // ReferenceError because setActiveSection is not in that scope.
+    useEffect(() => {
+        const unsubscribe = subscribeNavigate((section) => {
+            if (['mail', 'calendar', 'contacts', 'todo'].includes(section)) {
+                setActiveSection(section)
+            }
+        })
+        return unsubscribe
+    }, [])
+
     // Clear the workspace search when moving between sections so a query typed
     // on one page doesn't leak into the next.
-    useEffect(() => { setSectionSearch('') }, [activeSection])
+    useEffect(() => {
+        setSectionSearch('')
+        setCompactSearchOpen(false)
+    }, [activeSection])
 
     useEffect(() => {
         const onKeyDown = (event) => {
+            if (event.defaultPrevented || settingsPageOpen || isAdvancedSearchOpen || externalLinkPromptUrl) return
             const actionId = matchShortcut(event, globalShortcutComboMap)
             if (!actionId) return
             const action = globalShortcutActionsRef.current[actionId]
@@ -1598,7 +1716,7 @@ const DashboardPage = () => {
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-    }, [globalShortcutComboMap])
+    }, [globalShortcutComboMap, settingsPageOpen, isAdvancedSearchOpen, externalLinkPromptUrl])
 
     useEffect(() => {
         const syncToolbarStyle = () => {
@@ -1614,6 +1732,7 @@ const DashboardPage = () => {
             const res = await fetch(apiUrl(`/api/offline/${accountId}/mailbox-counts`), { cache: 'no-store' })
             if (!res.ok) return
             const data = await res.json()
+            if (accountIdRef.current !== accountId) return
             if (data.counts && typeof data.counts === 'object') {
                 setMailboxCounts(data.counts)
             }
@@ -1713,8 +1832,6 @@ const DashboardPage = () => {
     const mainBarRegion = layoutRegions.main || 'top'
     const appsBarRegion = layoutRegions.apps || 'left'
     const isMainBarVertical = mainBarRegion === 'left' || mainBarRegion === 'right'
-    const isMailboxesRight = layoutRegions.mailboxes === 'right'
-    const isMaillistRight = layoutRegions.maillist === 'right'
 
     const handleAccountButtonClick = () => setAccountMenuOpen(!accountMenuOpen)
     const closeAccountMenu = () => setAccountMenuOpen(false)
@@ -1768,6 +1885,7 @@ const DashboardPage = () => {
             let localRes = await fetch(apiUrl(`/api/offline/${accountId}/local-mailboxes`), { cache: 'no-store' })
             if (localRes.ok) {
                 const data = await localRes.json()
+                if (accountIdRef.current !== accountId) return
                 const normalized = normalizeMailboxResponse(data)
                 setFolders(prev => (JSON.stringify(prev) === JSON.stringify(normalized.allMailboxes) ? prev : normalized.allMailboxes))
                 setLabels(prev => (JSON.stringify(prev) === JSON.stringify(normalized.labels) ? prev : normalized.labels))
@@ -1780,10 +1898,11 @@ const DashboardPage = () => {
             // Then try remote if online and backend is reachable
             if (networkOnline && backendReachable) {
                 const ok = remoteMailAvailable || (await ensureImapConnected())
-                if (ok) {
+                if (ok && accountIdRef.current === accountId) {
                     const remoteRes = await fetch(apiUrl(`/api/mail/${accountId}/mailboxes`), { cache: 'no-store' })
                     if (remoteRes.ok) {
                         const data = await remoteRes.json()
+                        if (accountIdRef.current !== accountId) return
                         const normalized = normalizeMailboxResponse(data)
                         setFolders(prev => (JSON.stringify(prev) === JSON.stringify(normalized.allMailboxes) ? prev : normalized.allMailboxes))
                         setLabels(prev => (JSON.stringify(prev) === JSON.stringify(normalized.labels) ? prev : normalized.labels))
@@ -1799,6 +1918,61 @@ const DashboardPage = () => {
         }
     }, [accountId, backendReachable, remoteMailAvailable, ensureImapConnected, networkOnline, fetchMailboxCounts])
 
+    const cancelScheduledSend = async (entryId) => {
+        if (!window.confirm(t('Cancel this scheduled message?'))) return
+        try {
+            const response = await fetch(apiUrl(`/api/offline/${accountId}/outbox/${entryId}/cancel`), { method: 'POST' })
+            if (!response.ok) throw new Error(t('Could not cancel the scheduled message.'))
+            setOutboxResult((current) => current?.accountId === accountId
+                ? { ...current, entries: current.entries.filter((entry) => entry.id !== entryId) }
+                : current)
+            await refreshStatus(accountId)
+        } catch (error) {
+            window.alert(error.message)
+        }
+    }
+
+    const retryOfflineActions = async () => {
+        try {
+            const response = await fetch(apiUrl(`/api/offline/${accountId}/retry-actions`), { method: 'POST' })
+            if (!response.ok) throw new Error(t('Could not retry mail actions.'))
+            if (accountIdRef.current !== accountId) return
+            await flushQueue(accountId)
+        } catch (error) {
+            window.alert(error.message)
+        }
+    }
+
+    useEffect(() => {
+        const dialog = outboxDialogRef.current
+        if (!outboxOpen || !accountId || !dialog) return
+        dialog.showModal()
+        const controller = new AbortController()
+        const refresh = async () => {
+            try {
+                const response = await fetch(apiUrl(`/api/offline/${accountId}/outbox`), {
+                    cache: 'no-store',
+                    signal: controller.signal,
+                })
+                if (!response.ok) throw new Error()
+                const entries = await response.json()
+                if (!controller.signal.aborted) {
+                    setOutboxResult({ accountId, entries })
+                    setOutboxError(false)
+                }
+            } catch {
+                if (!controller.signal.aborted) setOutboxError(true)
+            }
+        }
+        void refresh()
+        const timer = window.setInterval(refresh, 5000)
+        return () => {
+            controller.abort()
+            window.clearInterval(timer)
+            dialog.close()
+        }
+    }, [accountId, outboxOpen])
+
     const handleReconnectImap = useCallback(async () => {
         if (!accountId || !backendReachable || !networkOnline || connecting) return
         const ok = await ensureImapConnected({ force: true, throttleMs: 0 })
@@ -1811,38 +1985,52 @@ const DashboardPage = () => {
     const loadMailsFromCache = useCallback(async (folder) => {
         if (listModeRef.current === 'search') return 0
         if (!accountId) return 0
-        const mailbox = (folder || '').toString().trim()
-        if (!mailbox) return 0
+        const mailbox = (folder || '').toString()
+        if (!mailbox || mailboxIdentity(mailbox) !== mailboxIdentity(selectedFolderRef.current)) return 0
+        const requestId = ++cacheListRequestIdRef.current
         try {
             const pageSize = 250
             const allMails = []
+            const loaded = loadedMailboxRef.current
+            const revisionQuery = loaded?.accountId === accountId && loaded.mailbox === mailbox
+                ? `&revision=${loaded.revision}`
+                : ''
+            let revision
             let nextPage = 1
 
             while (true) {
                 const res = await fetch(
-                    apiUrl(`/api/offline/${accountId}/local-list?mailbox=${encodeURIComponent(mailbox)}&page=${nextPage}&per_page=${pageSize}`),
+                    apiUrl(`/api/offline/${accountId}/local-list?mailbox=${encodeURIComponent(mailbox)}&page=${nextPage}&per_page=${pageSize}${nextPage === 1 ? revisionQuery : ''}`),
                     { cache: 'no-store' },
                 )
-                if (!res.ok) break
+                if (requestId !== cacheListRequestIdRef.current) return 0
+                if (res.status === 304) return loaded?.count || 0
+                if (!res.ok) return 0
 
                 const data = await res.json()
+                if (nextPage === 1) revision = data.revision
+                // A concurrent update can shift page boundaries. The next
+                // poll retries from page 1 if this snapshot was invalidated.
+                else if (revision !== data.revision) return loaded?.count || 0
                 const chunk = Array.isArray(data.mails) ? data.mails : []
                 const chunkWithMailbox = chunk.map(m => ({ ...m, mailbox }))
                 allMails.push(...chunkWithMailbox)
                 
-                if (chunk.length < pageSize) break
+                if (chunk.length < pageSize || (Number.isInteger(data.total_count) && allMails.length >= data.total_count)) break
                 nextPage++
             }
             
             const currentAccountId = accountIdRef.current
-            const currentSelectedFolder = (selectedFolderRef.current || '').toString().trim()
+            const currentSelectedFolder = selectedFolderRef.current
 
             if (
-                currentAccountId === accountId
+                requestId === cacheListRequestIdRef.current
+                && currentAccountId === accountId
                 && listModeRef.current !== 'search'
                 && currentSelectedFolder
-                && currentSelectedFolder.toLowerCase() === mailbox.toLowerCase()
+                && mailboxIdentity(currentSelectedFolder) === mailboxIdentity(mailbox)
             ) {
+                loadedMailboxRef.current = { accountId, mailbox, revision, count: allMails.length }
                 setMails(allMails)
             }
 
@@ -1859,7 +2047,7 @@ const DashboardPage = () => {
         if (!accountId || !remoteMailAvailable || !folder || listMode === 'search') return false
         try {
             const params = new URLSearchParams({ mailbox: folder, page: String(page), per_page: String(per) })
-            if (forceAll) params.set('force_all', '1')
+            if (forceAll) params.set('force_all', 'true')
             const res = await fetch(apiUrl(`/api/offline/${accountId}/sync-mailbox?${params.toString()}`), { method: 'POST' })
             return res.ok
         } catch (err) {
@@ -1875,12 +2063,12 @@ const DashboardPage = () => {
         if (listModeRef.current === 'search') return
 
         const currentMails = Array.isArray(mailsRef.current) ? mailsRef.current : []
-        const currentMailbox = (currentMails?.[0]?.mailbox || '').toString().trim()
-        const selectedMailbox = (selectedFolder || '').toString().trim()
+        const currentMailbox = currentMails?.[0]?.mailbox
+        const selectedMailbox = selectedFolder
         const mailboxMismatch = (
             currentMailbox
             && selectedMailbox
-            && currentMailbox.toLowerCase() !== selectedMailbox.toLowerCase()
+            && mailboxIdentity(currentMailbox) !== mailboxIdentity(selectedMailbox)
         )
         const shouldShowLoading = !background && (currentMails.length === 0 || mailboxMismatch)
         const requestId = shouldShowLoading ? (mailLoadRequestIdRef.current + 1) : mailLoadRequestIdRef.current
@@ -1958,8 +2146,7 @@ const DashboardPage = () => {
         }
     }, [transfer, activeSection, accountId, listMode, loadMailsFromCache, selectedFolder, fetchMailboxCounts])
 
-    // While a background sync is actively downloading, poll cache every 3 s so newly
-    // synced emails appear in the list without waiting for the full sync to finish.
+    // Check the mailbox revision while a background sync is downloading.
     useEffect(() => {
         if (!accountId || activeSection !== 'mail' || listMode === 'search') return
         if (!transfer || !selectedFolder) return
@@ -2011,13 +2198,12 @@ const DashboardPage = () => {
             if (cancelled) return
             if (autoRefreshInFlightRef.current) return
             autoRefreshInFlightRef.current = true
-	            try {
-	                await loadMails({ allowCache: true, forceRemote: false, background: true, skipRemoteSync: true })
-	                if (cancelled) return
-	                void fetchMailboxCounts()
-	            } finally {
-	                autoRefreshInFlightRef.current = false
-	            }
+            try {
+                await loadMailsFromCache(selectedFolder)
+                if (!cancelled) await fetchMailboxCounts()
+            } finally {
+                autoRefreshInFlightRef.current = false
+            }
         }
 
         const timer = window.setInterval(tick, MAIL_AUTO_REFRESH_INTERVAL_MS)
@@ -2031,7 +2217,7 @@ const DashboardPage = () => {
         backendReachable,
         fetchMailboxCounts,
         listMode,
-        loadMails,
+        loadMailsFromCache,
         selectedFolder,
     ])
 
@@ -2052,16 +2238,6 @@ const DashboardPage = () => {
             if (!backendReachableRef.current) return
             notifPollInFlightRef.current = true
             try {
-                // Best-effort remote sync so new server-side mail lands in the
-                // local cache even when INBOX isn't the active folder.
-                if (remoteMailAvailableRef.current) {
-                    try {
-                        await fetch(
-                            apiUrl(`/api/offline/${accountId}/sync-mailbox?mailbox=INBOX&page=1&per_page=50`),
-                            { method: 'POST' },
-                        )
-                    } catch { /* offline; fall back to whatever is cached */ }
-                }
                 if (cancelled) return
 
                 const res = await fetch(
@@ -2113,7 +2289,7 @@ const DashboardPage = () => {
             cancelled = true
             window.clearInterval(timer)
         }
-    }, [accountId])
+    }, [accountId, backendReachable])
 
     // Keep the OS unread badge (macOS dock / Linux launcher) and tray tooltip in
     // sync with the INBOX unread count.
@@ -2135,14 +2311,64 @@ const DashboardPage = () => {
         setUnreadBadge(count)
     }, [mailboxCounts, accountId])
 
+    const exitSearchMode = useCallback(() => {
+        searchRequestRef.current?.abort()
+        searchRequestRef.current = null
+        listModeRef.current = 'mailbox'
+        setLoadingMails(false)
+        setListMode('mailbox')
+        setActiveSearch(null)
+        setSearchText('')
+        loadedMailboxRef.current = null
+        setMails([])
+        setSelectedMail(null)
+        setMailContent(null)
+        setCurrentPage(1)
+        lastMailboxBeforeSearchRef.current = null
+    }, [setSelectedMail])
+
+    useEffect(() => {
+        exitSearchMode()
+        return () => searchRequestRef.current?.abort()
+    }, [accountId, exitSearchMode])
+
+    const clearAdvancedSearch = useCallback(() => {
+        const backFolder = lastMailboxBeforeSearchRef.current || selectedFolder || 'INBOX'
+        exitSearchMode()
+        setSelectedFolder(backFolder)
+    }, [exitSearchMode, selectedFolder])
+
+    useEffect(() => {
+        if (searchNetworkOnlineRef.current === networkOnline) return
+        searchNetworkOnlineRef.current = networkOnline
+        if (searchRequestRef.current) clearAdvancedSearch()
+    }, [clearAdvancedSearch, networkOnline])
+
+    const handleSelectFolder = useCallback((folder) => {
+        const nextFolder = (folder || '').toString()
+        if (!nextFolder) return
+        if (listModeRef.current === 'search') {
+            exitSearchMode()
+        }
+        if (nextFolder !== selectedFolderRef.current) {
+            cacheListRequestIdRef.current += 1
+            selectedFolderRef.current = nextFolder
+            setSelectedMail(null)
+            setMailContent(null)
+        }
+        setSelectedFolder(nextFolder)
+    }, [exitSearchMode, setSelectedMail])
+
     // Tray menu actions (New Mail / Settings) and mail-notification clicks.
     // Handled here in DashboardPage so they work from any section: "New Mail"
     // routes through the compose queue (drained by the mail UI whenever it
-    // mounts), "Settings" navigates, and a notification click opens the mail.
+    // mounts), "Settings" opens the overlay, and a notification click opens the mail.
     useEffect(() => {
         let active = true
         let unlistenNewMail = () => {}
         let unlistenSettings = () => {}
+        let unlistenWorkspace = () => {}
+        let unlistenQuickReply = () => {}
 
         ;(async () => {
             try {
@@ -2152,13 +2378,23 @@ const DashboardPage = () => {
                     requestNewCompose()
                 })
                 const u2 = await listen('tray://settings', () => {
-                    navigate('/settings')
+                    setSettingsPageOpen(true)
+                })
+                const u3 = await listen('tray://workspace', ({ payload }) => {
+                    if (payload === 'calendar' || payload === 'todo') setActiveSection(payload)
+                })
+                const u4 = await listen('tray://quick-reply', () => {
+                    setActiveSection('mail')
+                    setSettingsPageOpen(false)
+                    setQuickReplyRequested(true)
                 })
                 if (active) {
+                    unlistenQuickReply = u4
+                    unlistenWorkspace = u3
                     unlistenNewMail = u1
                     unlistenSettings = u2
                 } else {
-                    u1(); u2()
+                    u1(); u2(); u3(); u4()
                 }
             } catch {
                 // Not running inside Tauri; tray events are unavailable.
@@ -2171,10 +2407,11 @@ const DashboardPage = () => {
             const kind = event.kind || 'mail'
             if (kind === 'calendar') { setActiveSection('calendar'); return }
             if (kind === 'todo') { setActiveSection('todo'); return }
+            if (kind === 'snooze') { setActiveSection('mail'); return }
             const mail = event.kind ? event.payload : event
             if (!mail) return
             setActiveSection('mail')
-            setSelectedFolder('INBOX')
+            handleSelectFolder(mail.mailbox || 'INBOX')
             openMailRef.current?.({ ...mail, mailbox: mail.mailbox || 'INBOX' })
         })
 
@@ -2182,51 +2419,37 @@ const DashboardPage = () => {
             active = false
             unlistenNewMail()
             unlistenSettings()
+            unlistenWorkspace()
+            unlistenQuickReply()
             unsubscribeOpen()
         }
-    }, [navigate])
+    }, [handleSelectFolder])
 
-
-    const exitSearchMode = useCallback(() => {
-        setListMode('mailbox')
-        setActiveSearch(null)
-        setSearchText('')
-        setMails([])
-        setSelectedMail(null)
-        setMailContent(null)
-        setCurrentPage(1)
-        lastMailboxBeforeSearchRef.current = null
-    }, [])
-
-    const clearAdvancedSearch = useCallback(() => {
-        const backFolder = lastMailboxBeforeSearchRef.current || selectedFolder || 'INBOX'
-        exitSearchMode()
-        setSelectedFolder(backFolder)
-    }, [exitSearchMode, selectedFolder])
-
-    const handleSelectFolder = useCallback((folder) => {
-        const nextFolder = (folder || '').toString().trim()
-        if (!nextFolder) return
-        if (listMode === 'search') {
-            exitSearchMode()
-        }
-        setSelectedFolder(nextFolder)
-    }, [exitSearchMode, listMode])
 
     const executeAdvancedSearch = useCallback(async (options = {}) => {
-        const { draftOverride } = options
+        const { draftOverride, draft = advancedSearchDraft } = options
         if (!accountId || !backendReachable) return
 
-        const criteria = { ...advancedSearchDraft, ...(draftOverride || {}) }
+        const criteria = { ...draft, ...draftOverride }
         const payload = buildAdvancedSearchPayload(criteria)
 
-        if (listMode !== 'search') {
+        if (listModeRef.current !== 'search') {
             lastMailboxBeforeSearchRef.current = selectedFolder || 'INBOX'
         }
+
+        searchRequestRef.current?.abort()
+        const controller = new AbortController()
+        searchRequestRef.current = controller
+        const { signal } = controller
+        mailLoadRequestIdRef.current += 1
+        cacheListRequestIdRef.current += 1
+        listModeRef.current = 'search'
 
         setActiveSection('mail')
         setCurrentPage(1)
         setListMode('search')
+        setActiveSearch({ criteria, totalCount: null })
+        setIsAdvancedSearchOpen(false)
         setSelectedMail(null)
         setMailContent(null)
         setMails([])
@@ -2245,27 +2468,45 @@ const DashboardPage = () => {
                 }
             }
 
-            setActiveSearch({ criteria, totalCount: null, source, startedAt })
+            if (signal.aborted) return
 
-            const res = await fetch(apiUrl(endpoint), {
+            const search = (path) => fetch(apiUrl(path), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
                 cache: 'no-store',
+                signal,
             })
+            const indexedResults = source === 'remote' && /(?:^|\s)text:/i.test(payload.keywords || '')
+                ? search(`/api/offline/${accountId}/search-advanced`)
+                    .then((response) => response.ok ? response.json() : null).catch(() => null)
+                : null
+            let res = await search(endpoint)
+            if (!res.ok && source === 'remote' && !signal.aborted) {
+                source = 'offline'
+                res = await search(`/api/offline/${accountId}/search-advanced`)
+            }
 
             if (!res.ok) {
                 const errBody = await res.json().catch(() => null)
-                const msg = errBody?.error || errBody?.message || 'Search failed.'
-                console.error('Advanced search error:', msg)
-                window.alert(msg)
-                setActiveSearch({ criteria, totalCount: 0, source, startedAt })
-                setMails([])
-                return
+                throw new Error(errBody?.error || errBody?.message || 'Search failed.')
             }
 
-            const data = await res.json().catch(() => ({}))
+            const data = await res.json()
+            if (signal.aborted) return
+            const cached = source === 'remote' && indexedResults ? await indexedResults : null
+            if (signal.aborted) return
             const items = Array.isArray(data?.mails) ? data.mails : []
+            if (Array.isArray(cached?.mails) && cached.mails.length) {
+                const keys = new Set(items.map((mail) => mailKey(mail, selectedFolder)))
+                for (const mail of cached.mails) {
+                    const key = mailKey(mail, selectedFolder)
+                    if (keys.has(key)) continue
+                    keys.add(key)
+                    items.push(mail)
+                }
+                source = 'hybrid'
+            }
             const normalized = items
                 .map((mail) => (
                     mail && typeof mail === 'object'
@@ -2277,18 +2518,19 @@ const DashboardPage = () => {
             setMails(normalized)
             setActiveSearch({
                 criteria,
-                totalCount: typeof data?.total_count === 'number' ? data.total_count : normalized.length,
+                totalCount: source !== 'hybrid' && typeof data?.total_count === 'number' ? data.total_count : normalized.length,
                 source,
                 startedAt,
             })
-            setIsAdvancedSearchOpen(false)
         } catch (error) {
+            if (signal.aborted) return
             console.error('Advanced search failed:', error)
-            window.alert('Search failed.')
-            setActiveSearch({ criteria, totalCount: 0, source, startedAt })
-            setMails([])
+            setActiveSearch({ criteria, source, startedAt, failed: true })
         } finally {
-            setLoadingMails(false)
+            if (searchRequestRef.current === controller && !signal.aborted) {
+                searchRequestRef.current = null
+                setLoadingMails(false)
+            }
         }
     }, [
         accountId,
@@ -2296,36 +2538,36 @@ const DashboardPage = () => {
         backendReachable,
         canUseRemoteMail,
         ensureImapConnected,
-        listMode,
         networkOnline,
         selectedFolder,
+        setSelectedMail,
     ])
 
 
 
+    const searchBySender = (address) => {
+        const from = address?.trim()
+        if (!from || !backendReachable) return
+        const draft = { ...createDefaultAdvancedSearchDraft(), from }
+        setAdvancedSearchDraft(draft)
+        setSearchText('')
+        setActiveTabId(null)
+        void executeAdvancedSearch({ draft })
+    }
+
     const prefetchInlineAssets = useCallback(
-        async (uid, mailbox) => {
+        async (uid, mailbox, uidValidity) => {
             if (!accountId || !backendReachable || !networkOnline) return null
             try {
                 const res = await fetch(
                     apiUrl(
-                        `/api/offline/${accountId}/local-content/${uid}/prefetch-inline?mailbox=${encodeURIComponent(mailbox)}`,
+                        `/api/offline/${accountId}/local-content/${encodeURIComponent(uid)}/prefetch-inline?${mailQuery(mailbox, uidValidity)}`,
                     ),
                     { method: 'POST', cache: 'no-store' },
                 )
                 if (!res.ok) return null
                 const data = await res.json().catch(() => null)
-                let html = data?.html_body || null
-                if (html) {
-                    try {
-                        const base = getApiBaseUrl() || apiUrl('/')
-                        // Replace hardcoded backend base returned by server (dev default)
-                        html = html.replace(/http:\/\/127\.0\.0\.1:5000/g, base)
-                    } catch {
-                        // ignore replacement errors
-                    }
-                }
-                return html
+                return data?.html_body || null
             } catch {
                 return null
             }
@@ -2334,51 +2576,44 @@ const DashboardPage = () => {
     )
 
     const openMail = async (mail) => {
-        if (mail?.id != null) dismissNotificationForMail(mail.id)
+        const mailbox = mail.mailbox || selectedFolder || 'INBOX'
+        const message = { ...mail, mailbox }
         setIsMailFullscreen(false)
-        setSelectedMail(mail)
+        setSelectedMail(message)
         setMailContent(null)
         setLoadingContent(true)
+        const controller = new AbortController()
+        previewRequestRef.current = controller
+        const { signal } = controller
         try {
-            const mailbox = mail?.mailbox || selectedFolder || 'INBOX'
-            let endpoint
+            const data = await fetchMessageContent(accountId, mail, mailbox, canUseRemoteMail, signal)
+            if (!data || signal.aborted) return
+            setMailContent(data)
 
-            endpoint = `/api/offline/${accountId}/local-content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-            let res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-
-            if (!res.ok && canUseRemoteMail) {
-                endpoint = `/api/mail/${accountId}/content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-                res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-            }
-
-            if (res.ok) {
-                const data = await res.json()
-                setMailContent(data)
-                if (mail.seen !== true) {
-                    setMailsSeenState([mail.id], true)
+            void prefetchInlineAssets(mail.id, mailbox, mail.uid_validity).then((html) => {
+                if (html && !signal.aborted) {
+                    setMailContent((prev) => (prev ? { ...prev, html_body: html } : prev))
                 }
-
-                prefetchInlineAssets(mail.id, mailbox).then((html) => {
-                    if (!html) return
-                    setMailContent((prev) => (prev && prev.id === mail.id ? { ...prev, html_body: html } : prev))
-                })
-            }
-        } catch {
-
+            })
+        } catch (error) {
+            if (!signal.aborted) console.error('Failed to load message:', error)
+        } finally {
+            if (!signal.aborted) setLoadingContent(false)
         }
-        setLoadingContent(false)
     }
     openMailRef.current = openMail
 
-    const queueAction = async (actionType, targetUid, payload = {}, targetFolderOverride = null) => {
-        if (!accountId || !backendReachable) return
+    const queueAction = useCallback(async (actionType, targetUid, payload = {}, targetFolderOverride = null, uidValidity) => {
+        if (!accountId || !backendReachable) throw new Error('Mail service is unavailable.')
+        const mailbox = targetFolderOverride || selectedFolder || 'INBOX'
         const response = await fetch(apiUrl(`/api/offline/${accountId}/actions`), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 action_type: actionType,
                 target_uid: targetUid || null,
-                target_folder: targetFolderOverride || selectedFolder || 'INBOX',
+                target_folder: mailbox,
+                uid_validity: uidValidity,
                 payload,
             }),
         })
@@ -2392,7 +2627,7 @@ const DashboardPage = () => {
             flushQueue(accountId)
         }
         return responseBody
-    }
+    }, [accountId, backendReachable, flushQueue, networkOnline, refreshStatus, selectedFolder])
 
     const dismissActionNotice = useCallback((noticeId) => {
         setActionNotices((prev) => prev.filter((notice) => notice.id !== noticeId))
@@ -2401,10 +2636,9 @@ const DashboardPage = () => {
     const enqueueUndoableAction = useCallback(({ label, apply, undo, commit, variant = 'default', commitLabel = 'Apply now', undoLabel = 'Undo', durationMs = 10_000 }) => {
         nextNoticeIdRef.current += 1
         const id = nextNoticeIdRef.current
-        const expiresAt = Date.now() + durationMs
 
         apply()
-        setActionNotices((prev) => [...prev, { id, label, durationMs, expiresAt, variant, commitLabel, undoLabel }])
+        setActionNotices((prev) => [...prev, { id, label, durationMs, variant, commitLabel, undoLabel }])
 
         const timeoutId = window.setTimeout(async () => {
             const pending = pendingNoticeActionsRef.current.get(id)
@@ -2441,104 +2675,125 @@ const DashboardPage = () => {
         }
     }, [dismissActionNotice])
 
-    const restoreMailSelection = useCallback((selectionSnapshot) => {
-        if (!selectionSnapshot) return
-        setSelectedMail((prev) => prev || selectionSnapshot.mail)
-        setMailContent((prev) => prev || selectionSnapshot.content)
-    }, [])
-
-    const deleteMailsOptimistic = async (mailIds) => {
-        const ids = Array.from(new Set((mailIds || []).filter(Boolean)))
-        if (ids.length === 0) return
+    const removeMailsOptimistic = (keys, destination) => {
+        const affected = new Set(keys.filter((key) => key && (!destination || JSON.parse(key)[0] !== destination)))
+        if (affected.size === 0) return
         const sourceFolder = selectedFolder || 'INBOX'
-        const affectedMails = mails.filter((mail) => ids.includes(mail.id))
-        const mailboxById = new Map(
-            affectedMails.map((mail) => [mail.id, mail.mailbox || sourceFolder]),
+        const sourceMode = listMode
+        const sourceSearch = activeSearch
+        const inSourceView = () => (
+            accountIdRef.current === accountId &&
+            selectedFolderRef.current === sourceFolder &&
+            listModeRef.current === sourceMode &&
+            (sourceMode !== 'search' || activeSearchRef.current === sourceSearch)
         )
-        const selectionSnapshot = selectedMail && ids.includes(selectedMail.id)
-            ? { mail: selectedMail, content: mailContent }
-            : null
-
+        const affectedMails = mails.filter((mail) => affected.has(mailKey(mail, sourceFolder)))
+        const restoreRows = (restoreKeys) => {
+            if (!inSourceView()) return
+            const restoring = new Set(restoreKeys)
+            setMails((prev) => {
+                const identityWithoutGeneration = (mail) => mailKey({ ...mail, uid_validity: 0 }, sourceFolder)
+                const existing = new Set(prev.map(identityWithoutGeneration))
+                return [...prev, ...affectedMails.filter((mail) => (
+                    restoring.has(mailKey(mail, sourceFolder)) && !existing.has(identityWithoutGeneration(mail))
+                ))]
+            })
+        }
+        const count = affected.size
         enqueueUndoableAction({
-            label: ids.length === 1 ? 'Mail deleted' : `${ids.length} mails deleted`,
+            label: destination
+                ? t('Moved {{count}} messages to {{folder}}', { count, folder: folderInfo(destination).label })
+                : t('Deleted {{count}} messages', { count }),
             apply: () => {
-                setMails((prev) => prev.filter((mail) => !ids.includes(mail.id)))
-                if (selectionSnapshot) {
+                setMails((prev) => prev.filter((mail) => !affected.has(mailKey(mail, sourceFolder))))
+                if (selectedMail && affected.has(mailKey(selectedMail, sourceFolder))) {
                     setSelectedMail(null)
                     setMailContent(null)
                 }
             },
-            undo: () => {
-                setMails((prev) => {
-                    const existing = new Set(prev.map((mail) => mail.id))
-                    return [...prev, ...affectedMails.filter((mail) => !existing.has(mail.id))]
-                })
-                restoreMailSelection(selectionSnapshot)
-            },
-            commit: () => Promise.all(ids.map((id) => (
-                queueAction('delete', id, {}, mailboxById.get(id) || sourceFolder)
-            ))),
-        })
-    }
-
-    const moveMailsOptimistic = async (mailIds, destination) => {
-        const ids = Array.from(new Set((mailIds || []).filter(Boolean)))
-        if (ids.length === 0 || !destination) return
-        const sourceFolder = selectedFolder || 'INBOX'
-        const destinationLabel = folderInfo(destination).label
-        const affectedMails = mails.filter((mail) => ids.includes(mail.id))
-        const mailboxById = new Map(
-            affectedMails.map((mail) => [mail.id, mail.mailbox || sourceFolder]),
-        )
-        const selectionSnapshot = selectedMail && ids.includes(selectedMail.id)
-            ? { mail: selectedMail, content: mailContent }
-            : null
-
-        enqueueUndoableAction({
-            label: ids.length === 1 ? `Mail moved to ${destinationLabel}` : `${ids.length} mails moved to ${destinationLabel}`,
-            apply: () => {
-                setMails((prev) => prev.filter((mail) => !ids.includes(mail.id)))
-                if (selectionSnapshot) {
-                    setSelectedMail(null)
-                    setMailContent(null)
+            undo: () => restoreRows(affected),
+            commit: async () => {
+                const failed = await queueMailActions([...affected], queueAction, destination ? 'move' : 'delete', destination ? { destination } : {})
+                if (failed.length > 0) {
+                    restoreRows(failed)
+                    window.alert(t('Could not queue {{count}} message actions.', { count: failed.length }))
                 }
             },
-            undo: () => {
-                setMails((prev) => {
-                    const existing = new Set(prev.map((mail) => mail.id))
-                    return [...prev, ...affectedMails.filter((mail) => !existing.has(mail.id))]
-                })
-                restoreMailSelection(selectionSnapshot)
-            },
-            commit: () => Promise.all(ids.map((id) => (
-                queueAction('move', id, { destination }, mailboxById.get(id) || sourceFolder)
-            ))),
         })
     }
 
-    const setMailsSeenState = async (mailIds, seen) => {
-        const ids = Array.from(new Set((mailIds || []).filter(Boolean)))
-        if (ids.length === 0) return
-        setMails((prev) => prev.map((mail) => (
-            ids.includes(mail.id) ? { ...mail, seen } : mail
-        )))
-        setSelectedMail((prev) => (prev && ids.includes(prev.id) ? { ...prev, seen } : prev))
+    const deleteMailsOptimistic = (keys) => removeMailsOptimistic(keys)
+    const moveMailsOptimistic = (keys, destination) => {
+        if (destination) removeMailsOptimistic(keys, destination)
+    }
+
+    const setMailsSeenState = useCallback(async (keys, seen, uidValidity) => {
+        const action = (type, uid, payload, mailbox, generation) =>
+            queueAction(type, uid, payload, mailbox, uidValidity ?? generation)
+        const failed = await queueMailActions(keys, action, seen ? 'mark_read' : 'mark_unread')
+        if (accountIdRef.current !== accountId) return
+        const successful = new Set(keys.filter((key) => !failed.includes(key)))
+        const update = (mail) => successful.has(mailKey(mail, selectedFolder)) ? { ...mail, seen } : mail
+        setMails((prev) => prev.map(update))
+        setSelectedMail(update)
+        setTabs((prev) => prev.map((tab) => tab.kind === 'mail' ? { ...tab, mail: update(tab.mail) } : tab))
         if (seen) {
-            // Drop any notification-center entries for mails that were just read.
-            setNotifications((prev) => prev.filter((n) => !ids.includes(n.id)))
+            setNotifications((prev) => prev.filter((mail) => !successful.has(mailKey(mail))))
+            for (const key of successful) {
+                const [mailbox, uid] = JSON.parse(key)
+                if (mailbox === 'INBOX') dismissNotificationForMail(uid)
+            }
         }
-        try {
-            const sourceFolder = selectedFolder || 'INBOX'
-            const mailboxById = new Map(
-                mails.filter((mail) => ids.includes(mail.id)).map((mail) => [mail.id, mail.mailbox || sourceFolder]),
-            )
-            await Promise.all(ids.map((id) => (
-                queueAction(seen ? 'mark_read' : 'mark_unread', id, {}, mailboxById.get(id) || sourceFolder)
-            )))
-        } catch (error) {
-            console.error('Failed to queue seen-state change:', error)
+        if (failed.length > 0) window.alert(t('Could not queue {{count}} message actions.', { count: failed.length }))
+    }, [accountId, queueAction, selectedFolder, setSelectedMail, t])
+
+    const setMailStar = useCallback(async (mail, flagged) => {
+        const key = mailKey(mail, selectedFolder)
+        const failed = await queueMailActions([key], queueAction, flagged ? 'star' : 'unstar')
+        if (accountIdRef.current !== accountId) return
+        if (failed.length) {
+            window.alert(t('Could not queue {{count}} message actions.', { count: failed.length }))
+            return
         }
-    }
+        const update = (candidate) => mailKey(candidate, selectedFolder) === key
+            ? { ...candidate, flagged }
+            : candidate
+        setMails((previous) => previous.map(update))
+        setSelectedMail(update)
+        setTabs((previous) => previous.map((tab) => tab.kind === 'mail' ? { ...tab, mail: update(tab.mail) } : tab))
+    }, [accountId, queueAction, selectedFolder, setSelectedMail, t])
+
+    const readingTab = activeTabId ? tabs.find((tab) => tab.id === activeTabId) : null
+    const readingMail = activeTabId ? readingTab?.mail : selectedMail
+    const readingKey = mailKey(readingMail, selectedFolder)
+    const readingContent = activeTabId ? tabContents[activeTabId] : mailContent
+    const readingIdentity = readingKey && readingContent
+        ? JSON.stringify([accountId, activeTabId, readingKey])
+        : ''
+    const readingSeen = readingMail?.seen === true
+    const readingValidity = readingMail?.uid_validity ?? 0
+    const readingVisible = activeSection === 'mail' && !settingsPageOpen
+        && (Boolean(activeTabId) || !inlineComposeSession)
+    const readingVisit = useRef(null)
+
+    useEffect(() => {
+        if (!readingIdentity) {
+            readingVisit.current = null
+            return
+        }
+        if (readingVisit.current?.identity !== readingIdentity) {
+            readingVisit.current = { identity: readingIdentity, handled: false }
+        }
+        const visit = readingVisit.current
+        if (readingSeen) visit.handled = true
+        // Older cached messages can be read before a sync verifies their IMAP identity.
+        if (visit.handled || !readingVisible || !(readingValidity > 0)) return
+        const timer = window.setTimeout(() => {
+            visit.handled = true
+            void setMailsSeenState([readingKey], true, readingValidity)
+        }, markAsReadDelaySeconds * 1000)
+        return () => window.clearTimeout(timer)
+    }, [markAsReadDelaySeconds, readingIdentity, readingKey, readingSeen, readingValidity, readingVisible, setMailsSeenState])
 
     const createMailbox = async (name) => {
         const mailboxName = name.trim()
@@ -2594,6 +2849,7 @@ const DashboardPage = () => {
                     return window.confirm(`Send ${count} separate replies?\n\n${preview}${suffix}`)
                 },
             })
+            if (ok) closeLinkedDraftEditors(accountId, composed.syncId)
             return ok
         } catch (error) {
             console.error('Failed to queue send action:', error)
@@ -2604,18 +2860,39 @@ const DashboardPage = () => {
 
     const saveComposeDraft = useCallback(async (composed) => {
         const payload = buildDraftSavePayload(composed, email || accountEmailLabel)
-        const response = await queueAction('save_draft', payload.draft_id, payload, 'Drafts')
+        const response = await queueAction('save_draft', payload.draft_id, payload, composed.draftMailbox || 'Drafts', composed.draftUidValidity)
         await loadFolders()
         if (mailboxRoles[selectedFolder] === 'drafts' || folderInfo(selectedFolder || '').label === 'Drafts') {
             await loadMailsFromCache(selectedFolder || 'Drafts', 1, perPage)
         }
-        return response?.draft_id || payload.draft_id || null
+        return response?.draft_id ? {
+            draftId: response.draft_id,
+            draftMailbox: response.draft_mailbox,
+            draftUidValidity: response.draft_uid_validity,
+        } : null
     }, [accountEmailLabel, email, loadFolders, loadMailsFromCache, mailboxRoles, perPage, queueAction, selectedFolder])
+
+    const openUnifiedMessage = async (mail) => {
+        try {
+            nextMailWindowId.current += 1
+            await invoke('open_mail_window', {
+                label: `mail-${nextMailWindowId.current}`,
+                mailDataJson: JSON.stringify({
+                    mail,
+                    accountId: mail.accountId,
+                    accountEmail: mail.accountEmail,
+                    mailbox: 'INBOX',
+                    preferOffline: true,
+                }),
+            })
+        } catch (error) {
+            window.alert(error.message || t('Could not open the message.'))
+        }
+    }
 
     const detachMailToWindow = async () => {
         if (!selectedMail) return
         try {
-            const { invoke } = await import('@tauri-apps/api/core')
             nextMailWindowId.current += 1
             const mailWindowLabel = `mail-${nextMailWindowId.current}`
             const mailbox = selectedMail?.mailbox || selectedFolder || 'INBOX'
@@ -2623,6 +2900,7 @@ const DashboardPage = () => {
                 mail: selectedMail,
                 mailContent: mailContent,
                 accountId: accountId,
+                accountEmail: accountEmailLabel || email,
                 mailbox: mailbox,
                 preferOffline: !canUseRemoteMail,
             }
@@ -2643,22 +2921,15 @@ const DashboardPage = () => {
         try {
 
             const mailbox = mail?.mailbox || selectedFolder || 'INBOX'
-            let content = null
-            let endpoint = `/api/offline/${accountId}/local-content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-            let res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-            if (!res.ok && canUseRemoteMail) {
-                endpoint = `/api/mail/${accountId}/content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-                res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-            }
-            if (res.ok) content = await res.json()
+            const content = await fetchMessageContent(accountId, mail, mailbox, canUseRemoteMail)
 
-            const { invoke } = await import('@tauri-apps/api/core')
             nextMailWindowId.current += 1
             const mailWindowLabel = `mail-${nextMailWindowId.current}`
             const mailData = {
                 mail: mail,
                 mailContent: content,
                 accountId: accountId,
+                accountEmail: accountEmailLabel || email,
                 mailbox: mailbox,
                 preferOffline: !canUseRemoteMail,
             }
@@ -2668,7 +2939,7 @@ const DashboardPage = () => {
                 mailDataJson: JSON.stringify(mailData),
             })
 
-            if (selectedMail?.id === mail.id) {
+            if (sameMail(selectedMail, mail, selectedFolder)) {
                 setSelectedMail(null)
                 setMailContent(null)
             }
@@ -2689,13 +2960,18 @@ const DashboardPage = () => {
 
     useEffect(() => {
         const handleKeyDown = (e) => {
-            if (e.key === 'Escape' && isMailFullscreen) {
+            if (e.key !== 'Escape' || e.defaultPrevented || settingsPageOpen || externalLinkPromptUrl) return
+            if (isAdvancedSearchOpen) {
+                e.preventDefault()
+                setIsAdvancedSearchOpen(false)
+            } else if (isMailFullscreen) {
+                e.preventDefault()
                 setIsMailFullscreen(false)
             }
         }
         window.addEventListener('keydown', handleKeyDown)
         return () => window.removeEventListener('keydown', handleKeyDown)
-    }, [isMailFullscreen])
+    }, [isMailFullscreen, settingsPageOpen, isAdvancedSearchOpen, externalLinkPromptUrl])
 
     const getShortTime = (dateValue) => {
         if (!dateValue) return ''
@@ -2736,7 +3012,7 @@ const DashboardPage = () => {
         try {
             const doc = iframe.contentDocument
             doc.open()
-            doc.write(sanitizeMailHtml(mailContent.html_body))
+            doc.write(sanitizeMailHtml(mailContent.html_body, getMailSanitizeOptions(accountId, t)))
             doc.close()
             resizeIframeToContent(iframe)
             window.setTimeout(() => resizeIframeToContent(iframe), 50)
@@ -2761,7 +3037,7 @@ const DashboardPage = () => {
                 mailIframeLinkCleanupRef.current = null
             }
         }
-    }, [iframeRef, mailContent, handleExternalLink, activeSection])
+    }, [iframeRef, mailContent, handleExternalLink, activeSection, accountId, t])
 
     useEffect(() => {
         if (mailContent?.html_body) return
@@ -2781,7 +3057,7 @@ const DashboardPage = () => {
     const timeStr = timeFormatter.format(nowForClock)
     const dateDayMonth = new Intl.DateTimeFormat(undefined, { day: '2-digit', month: '2-digit' })
         .format(nowForClock)
-        .replace(/[\/-]/g, '.')
+        .replace(/[/-]/g, '.')
     const dateYear = new Intl.DateTimeFormat(undefined, { year: 'numeric' }).format(nowForClock)
     const [timeMain, timeSuffix] = timeStr.includes(' ')
         ? timeStr.split(' ')
@@ -2798,6 +3074,7 @@ const DashboardPage = () => {
 
     const mainBarNode = (
             <div className={`db-navbar db-navbar--${mainBarRegion}`}>
+                <DemoBadge />
                 <button
                     className="db-logo-btn"
                     style={{
@@ -2827,34 +3104,42 @@ const DashboardPage = () => {
                 {!isMailSection ? (
                     // Non-mail workspaces: a live filter over the current page's content.
                     isMainBarVertical ? (
-                        <button
-                            type="button"
-                            className="db-search-compact-btn"
-                            onClick={() => {
-                                const input = document.querySelector('.db-search input')
-                                if (input) input.focus()
-                            }}
-                            title={t('Search')}
-                            aria-label={t('Search')}
-                        >
-                            <img src="/img/icons/search.svg" className="svg-icon-inline" />
-                        </button>
+                        <div className="db-section-search">
+                            <button
+                                ref={compactSearchButton}
+                                type="button"
+                                className="db-search-compact-btn"
+                                onClick={() => setCompactSearchOpen((open) => !open)}
+                                title={t('Search')}
+                                aria-label={t('Search')}
+                                aria-expanded={compactSearchOpen}
+                            >
+                                <img src="/img/icons/search.svg" alt="" className="svg-icon-inline" />
+                            </button>
+                            {compactSearchOpen && (
+                                <div className="db-search db-section-search__input">
+                                    <input type="search" autoFocus aria-label={t('Search')}
+                                        placeholder={t('Search')} value={sectionSearch}
+                                        onChange={(event) => setSectionSearch(event.target.value)}
+                                        onKeyDown={(event) => {
+                                            if (event.key !== 'Escape') return
+                                            event.preventDefault()
+                                            event.stopPropagation()
+                                            setCompactSearchOpen(false)
+                                            compactSearchButton.current?.focus()
+                                        }} />
+                                </div>
+                            )}
+                        </div>
                     ) : (
                         <div className="db-search">
                             <input
                                 type="search"
-                                placeholder="Search..."
+                                placeholder={t('Search')}
+                                aria-label={t('Search')}
                                 value={sectionSearch}
                                 onChange={(e) => setSectionSearch(e.target.value)}
                             />
-                            <button
-                                type="button"
-                                className="db-search-btn"
-                                aria-label={t('Search')}
-                                title={t('Search')}
-                            >
-                                <img src="/img/icons/search.svg" className="svg-icon-inline" />
-                            </button>
                         </div>
                     )
                 ) : isMainBarVertical ? (
@@ -2881,7 +3166,7 @@ const DashboardPage = () => {
                                     setIsAdvancedSearchOpen(true)
                                     return
                                 }
-                                executeAdvancedSearch({ draftOverride: { keywords: trimmed } })
+                                executeAdvancedSearch({ draft: { ...createDefaultAdvancedSearchDraft(), keywords: trimmed } })
                             }}
                         />
                         <button
@@ -2901,7 +3186,7 @@ const DashboardPage = () => {
                                     setIsAdvancedSearchOpen(true)
                                     return
                                 }
-                                executeAdvancedSearch({ draftOverride: { keywords: trimmed } })
+                                executeAdvancedSearch({ draft: { ...createDefaultAdvancedSearchDraft(), keywords: trimmed } })
                             }}
                             aria-label={t('Search')}
                             title={t('Search')}
@@ -2910,7 +3195,6 @@ const DashboardPage = () => {
                         </button>
                     </div>
                 )}
-                <DemoBadge />
                 <div className="db-navbar-right">
                     <div className="db-navbar-right__top">
                         <div className={`db-clock${isMainBarVertical ? ' db-clock--stack' : ''}`}>
@@ -2927,7 +3211,7 @@ const DashboardPage = () => {
                             )}
                         </div>
                         <div className={`db-sync-indicator ${syncState === 'syncing' ? 'is-syncing' : ''}`}>
-                            <button type="button" className="db-icon-btn db-sync-indicator__btn" aria-label="Sync and network status">
+                            <button type="button" className="db-icon-btn db-sync-indicator__btn" aria-label={t('Sync and network status: {{status}}', { status: syncSummary })}>
                                 {networkOnline && canUseRemoteMail ? <img src="/img/icons/online.svg" className="svg-icon-inline" /> : (networkOnline ? <img src="/img/icons/online-but-problem.svg" className="svg-icon-inline" /> : <img src="/img/icons/offline.svg" className="svg-icon-inline" />)}
                                 <span
                                     className={`db-sync-indicator__dot ${canUseRemoteMail ? 'live' : 'offline'} ${syncState === 'syncing' ? 'syncing' : ''}`}
@@ -2935,14 +3219,15 @@ const DashboardPage = () => {
                                 />
                             </button>
                             <div className="db-sync-popover" role="tooltip">
-                                <div className="db-sync-popover__title">Network</div>
-                                <div className="db-sync-popover__row">Internet: {networkOnline ? 'online' : 'offline'}</div>
-                                <div className="db-sync-popover__row">Mode: {canUseRemoteMail ? 'Live' : 'Offline Cache'}</div>
-                                <div className="db-sync-popover__row">Sync: {syncState}</div>
-                                <div className="db-sync-popover__row">Queue: {queueDepth}</div>
-                                <div className="db-sync-popover__row">Backend: {backendReachable ? 'reachable' : 'down'}</div>
-                                <div className="db-sync-popover__row">IMAP: {imapReachable ? 'reachable' : 'down'}</div>
-                                <div className="db-sync-popover__row">SMTP: {smtpReachable ? 'configured' : 'not set'}</div>
+                                <div className="db-sync-popover__title">{syncSummary}</div>
+                                <div className="db-sync-popover__row" role="status" aria-live="polite">{t('Network details')}</div>
+                                <div className="db-sync-popover__row">{t('Internet')}: {networkOnline ? t('Online') : t('Offline')}</div>
+                                <div className="db-sync-popover__row">{t('Mode')}: {canUseRemoteMail ? t('Live') : t('Offline cache')}</div>
+                                <div className="db-sync-popover__row">{t('Sync')}: {t(syncState)}</div>
+                                <div className="db-sync-popover__row">{t('Queue')}: {queueDepth}</div>
+                                <div className="db-sync-popover__row">{t('Backend')}: {backendReachable ? t('Reachable') : t('Unavailable')}</div>
+                                <div className="db-sync-popover__row">IMAP: {imapReachable ? t('Reachable') : t('Unavailable')}</div>
+                                <div className="db-sync-popover__row">SMTP: {smtpReachable ? t('Configured') : t('Not configured')}</div>
                                 <button
                                     type="button"
                                     className="db-sync-popover__action"
@@ -2954,6 +3239,24 @@ const DashboardPage = () => {
                                 {lastSyncAt && <div className="db-sync-popover__row">Last sync: {lastSyncAt}</div>}
                                 {formatTransfer(transfer?.receiving) && <div className="db-sync-popover__row">{formatTransfer(transfer.receiving)}</div>}
                                 {formatTransfer(transfer?.sending) && <div className="db-sync-popover__row">{formatTransfer(transfer.sending)}</div>}
+                                {stoppedActions > 0 && (
+                                    <div className="db-sync-popover__row">{t('Failed mail actions')}: {stoppedActions}</div>
+                                )}
+                                {retryableFailures > 0 && (
+                                    <button
+                                        type="button"
+                                        className="db-sync-popover__action"
+                                        onClick={retryOfflineActions}
+                                        disabled={!networkOnline || !backendReachable}
+                                    >
+                                        {t('Retry mail actions')}
+                                    </button>
+                                )}
+                                <button type="button" className="db-sync-popover__action" onClick={() => {
+                                    setOutboxResult(null)
+                                    setOutboxError(false)
+                                    setOutboxOpen(true)
+                                }}>{t('Outbox')}</button>
                                 {lastError && <div className="db-sync-popover__error">Error: {lastError}</div>}
                             </div>
                         </div>
@@ -3035,7 +3338,7 @@ const DashboardPage = () => {
                                                         setNotifOpen(false)
                                                         setNotifications((prev) => prev.filter((x) => x.id !== n.id))
                                                         setActiveSection('mail')
-                                                        setSelectedFolder(n.mailbox || 'INBOX')
+                                                        handleSelectFolder(n.mailbox || 'INBOX')
                                                         openMailRef.current?.({ ...n, mailbox: n.mailbox || 'INBOX' })
                                                     }}
                                                     style={{
@@ -3132,6 +3435,7 @@ const DashboardPage = () => {
                 <div className={`db-sidebar${appMenuVisible ? '' : ' db-sidebar--hidden'}`}>
                     {[
                         { key: 'mail', icon: <img src="/img/icons/mail.svg" alt="Mail" className="svg-icon-inline" />, label: t('Mail') },
+                        { key: 'unified', icon: <img src="/img/icons/all-mails.svg" alt="" className="svg-icon-inline" />, label: t('Unified inbox') },
                         { key: 'calendar', icon: <img src="/img/icons/calendar.svg" alt="Calendar" className="svg-icon-inline" />, label: t('Calendar') },
                         { key: 'contacts', icon: <img src="/img/icons/contacts.svg" alt="Contacts" className="svg-icon-inline" />, label: t('Contacts') },
                         { key: 'todo', icon: <img src="/img/icons/todo.svg" alt="Todo" className="svg-icon-inline" />, label: t('Todo') }
@@ -3140,6 +3444,8 @@ const DashboardPage = () => {
                             key={item.key}
                             className={`db-sidebar-btn ${activeSection === item.key ? 'active' : ''}`}
                             title={item.label}
+                            aria-label={item.label}
+                            aria-pressed={activeSection === item.key}
                             onClick={() => setActiveSection(item.key)}
                         >
                             {item.icon}
@@ -3150,17 +3456,25 @@ const DashboardPage = () => {
 
     const dashboardContent = activeSection === 'mail' ? (
                             <MailSection
+                                quickReplyRequested={quickReplyRequested}
+                                setQuickReplyRequested={setQuickReplyRequested}
                                 injectedMainBar={mainBarNode}
                                 injectedAppsBar={appsBarNode}
                                 appLayout={appLayout}
                                 onExternalLink={handleExternalLink}
+                                shortcutsBlocked={settingsPageOpen || isAdvancedSearchOpen || !!externalLinkPromptUrl}
                                 accountId={accountId}
                                 accountEmail={accountEmailLabel}
+                                activeSnoozes={activeSnoozes}
+                                saveSnoozes={saveSnoozes}
                                 backendReachable={backendReachable}
+                                keyringBlocked={keyringBlocked}
                                 networkOnline={networkOnline}
                                 listMode={listMode}
+                                threadViewEnabled={threadViewEnabled}
                                 activeSearch={activeSearch}
                                 onClearSearch={clearAdvancedSearch}
+                                onSearchBySender={searchBySender}
                                 onSelectFolder={handleSelectFolder}
                                 ensureImapConnected={ensureImapConnected}
                                 folders={folders}
@@ -3200,6 +3514,8 @@ const DashboardPage = () => {
                                 deleteMailsOptimistic={deleteMailsOptimistic}
                                 moveMailsOptimistic={moveMailsOptimistic}
                                 setMailsSeenState={setMailsSeenState}
+                                setMailStar={setMailStar}
+                                markAsReadDelaySeconds={markAsReadDelaySeconds}
                                 queueAction={queueAction}
                                 createMailbox={createMailbox}
                                 canUseRemoteMail={canUseRemoteMail}
@@ -3215,8 +3531,6 @@ const DashboardPage = () => {
                                 setActiveTabId={setActiveTabId}
                                 tabContents={tabContents}
                                 setTabContents={setTabContents}
-                                loadingTab={loadingTab}
-                                setLoadingTab={setLoadingTab}
                                 nextTabId={nextTabId}
                                 accountForm={accountForm}
                                 mailboxCounts={mailboxCounts}
@@ -3231,9 +3545,13 @@ const DashboardPage = () => {
                 <div className={`db-main-container${(activeSection === 'contacts' || activeSection === 'calendar' || activeSection === 'todo') ? ' db-main-container--flush' : ''}`}>
                     <div className="db-content-area">
                         <div className="db-section-area">
-                            {activeSection === 'calendar' && <CalendarSection accountId={accountId} toolbarStyle={toolbarStyle} searchQuery={sectionSearch} />}
-                            {activeSection === 'contacts' && <ContactsSection accountId={accountId} toolbarStyle={toolbarStyle} searchQuery={sectionSearch} />}
-                            {activeSection === 'todo' && <TodoSection accountId={accountId} toolbarStyle={toolbarStyle} searchQuery={sectionSearch} />}
+                            <Suspense fallback={null}>
+                                {activeSection === 'unified' && <UnifiedInbox onOpen={openUnifiedMessage}
+                                    online={networkOnline && backendReachable} searchQuery={sectionSearch} />}
+                                {activeSection === 'calendar' && <CalendarSection accountId={accountId} toolbarStyle={toolbarStyle} searchQuery={sectionSearch} />}
+                                {activeSection === 'contacts' && <ContactsSection accountId={accountId} toolbarStyle={toolbarStyle} searchQuery={sectionSearch} />}
+                                {activeSection === 'todo' && <TodoSection accountId={accountId} toolbarStyle={toolbarStyle} searchQuery={sectionSearch} />}
+                            </Suspense>
                         </div>
                     </div>
                 </div>
@@ -3249,43 +3567,81 @@ const DashboardPage = () => {
                 onCancel={closeExternalLinkPrompt}
                 onSelect={onExternalLinkPromptSelect}
             />
+            {keyringHelp && (
+                <div className="db-keyring-alert" role="alert">{keyringHelp}</div>
+            )}
             {dashboardContent}
+            {outboxOpen && (
+                <dialog ref={outboxDialogRef} className="db-compose-exit-panel" aria-label={t('Outbox')}
+                    onCancel={(event) => { event.preventDefault(); setOutboxOpen(false) }}>
+                    <div className="db-compose-exit-panel__header">
+                        <div className="db-compose-exit-panel__title">{t('Outbox')}</div>
+                    </div>
+                    <div className="db-compose-exit-panel__body">
+                        {outboxError && <p role="alert">{t('Could not load the outbox.')}</p>}
+                        {!outboxError && !outboxEntries && <p role="status">{t('Loading…')}</p>}
+                        {!outboxError && outboxEntries?.length === 0 && <p>{t('The outbox is empty.')}</p>}
+                        {!!outboxEntries?.length && (
+                            <ul style={{ maxHeight: '50vh', overflow: 'auto' }}>
+                                {outboxEntries.map((entry) => (
+                                    <li key={entry.id}>
+                                        <strong>{entry.subject || t('(no subject)')}</strong>
+                                        {entry.recipients && <div>{entry.recipients}</div>}
+                                        <div>{t(entry.status)} · {t('Attempts')}: {entry.attempt_count}</div>
+                                        {entry.scheduled_at && <div>{t('Scheduled time')}: {new Date(entry.scheduled_at).toLocaleString()}</div>}
+                                        {entry.next_retry_at && (!entry.scheduled_at || entry.last_error) &&
+                                            <div>{t('Next retry')}: {entry.next_retry_at} UTC</div>}
+                                        {entry.can_cancel && <button type="button" className="db-advanced-search-btn"
+                                            onClick={() => cancelScheduledSend(entry.id)}>{t('Cancel scheduled send')}</button>}
+                                        {entry.last_error && <div>{entry.last_error}</div>}
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                    </div>
+                    <div className="db-compose-exit-panel__actions">
+                        {outboxEntries?.some((entry) => entry.retryable) && (
+                            <button type="button" className="db-advanced-search-btn" onClick={retryOfflineActions}
+                                disabled={!networkOnline || !backendReachable}>{t('Retry mail actions')}</button>
+                        )}
+                        <button type="button" className="db-advanced-search-btn" onClick={() => setOutboxOpen(false)}>
+                            {t('Close')}
+                        </button>
+                    </div>
+                </dialog>
+            )}
             {actionNotices.length > 0 && (
                 <div className="db-action-notices" aria-live="polite">
-                    {actionNotices.map((notice) => {
-                        const remaining = Math.max(0, notice.expiresAt - noticeNow)
-                        const progress = notice.durationMs > 0 ? (remaining / notice.durationMs) * 100 : 0
-                        return (
-                            <div key={notice.id} className={`db-action-notice ${notice.variant === 'warning' ? 'db-action-notice--warning' : ''}`}>
-                                <div className="db-action-notice__body">
-                                    <span className="db-action-notice__text">{notice.label}</span>
-                                    <div className="db-action-notice__actions">
-                                        <button
-                                            type="button"
-                                            className="db-action-notice__icon-btn db-action-notice__icon-btn--confirm"
-                                            onClick={() => commitActionNotice(notice.id)}
-                                            aria-label={notice.commitLabel || 'Apply now'}
-                                            title={notice.commitLabel || 'Apply now'}
-                                        >
-                                            ✓
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className="db-action-notice__icon-btn db-action-notice__icon-btn--cancel"
-                                            onClick={() => undoActionNotice(notice.id)}
-                                            aria-label={notice.undoLabel || 'Cancel'}
-                                            title={notice.undoLabel || 'Cancel'}
-                                        >
-                                            <img src="/img/icons/close.svg" className="svg-icon-inline" />
-                                        </button>
-                                    </div>
-                                </div>
-                                <div className="db-action-notice__progress">
-                                    <span className="db-action-notice__progress-bar" style={{ width: `${progress}%` }} />
+                    {actionNotices.map((notice) => (
+                        <div key={notice.id} className={`db-action-notice ${notice.variant === 'warning' ? 'db-action-notice--warning' : ''}`}>
+                            <div className="db-action-notice__body">
+                                <span className="db-action-notice__text">{notice.label}</span>
+                                <div className="db-action-notice__actions">
+                                    <button
+                                        type="button"
+                                        className="db-action-notice__icon-btn db-action-notice__icon-btn--confirm"
+                                        onClick={() => commitActionNotice(notice.id)}
+                                        aria-label={notice.commitLabel || 'Apply now'}
+                                        title={notice.commitLabel || 'Apply now'}
+                                    >
+                                        ✓
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="db-action-notice__icon-btn db-action-notice__icon-btn--cancel"
+                                        onClick={() => undoActionNotice(notice.id)}
+                                        aria-label={notice.undoLabel || 'Cancel'}
+                                        title={notice.undoLabel || 'Cancel'}
+                                    >
+                                        <img src="/img/icons/close.svg" className="svg-icon-inline" />
+                                    </button>
                                 </div>
                             </div>
-                        )
-                    })}
+                            <div className="db-action-notice__progress">
+                                <span className="db-action-notice__progress-bar" style={{ animationDuration: `${notice.durationMs}ms` }} />
+                            </div>
+                        </div>
+                    ))}
                 </div>
             )}
             {isAdvancedSearchOpen && (
@@ -3364,7 +3720,7 @@ const DashboardPage = () => {
                                                         : {
                                                             ...prev,
                                                             scope: 'mailboxes',
-                                                            mailboxes: dedupeStringsCaseInsensitive([selectedFolder || 'INBOX']),
+                                                            mailboxes: dedupeMailboxes([selectedFolder || 'INBOX']),
                                                         }
                                                 ))
                                             }}
@@ -3377,7 +3733,7 @@ const DashboardPage = () => {
                                         ) : (
                                             searchMailboxOptions.map((mailbox) => {
                                                 const checked = advancedSearchDraft.mailboxes
-                                                    .some((entry) => entry.toLowerCase() === mailbox.toLowerCase())
+                                                    .some((entry) => mailboxIdentity(entry) === mailboxIdentity(mailbox))
                                                 const label = folderInfo(mailbox).label
                                                 return (
                                                     <label key={mailbox} className="db-advanced-search-mailbox-item">
@@ -3387,12 +3743,12 @@ const DashboardPage = () => {
                                                             onChange={(e) => {
                                                                 const nextChecked = e.target.checked
                                                                 setAdvancedSearchDraft((prev) => {
-                                                                    const current = dedupeStringsCaseInsensitive(prev.mailboxes)
-                                                                    const exists = current.some((entry) => entry.toLowerCase() === mailbox.toLowerCase())
+                                                                    const current = dedupeMailboxes(prev.mailboxes)
+                                                                    const exists = current.some((entry) => mailboxIdentity(entry) === mailboxIdentity(mailbox))
                                                                     const next = nextChecked
                                                                         ? (exists ? current : [...current, mailbox])
-                                                                        : current.filter((entry) => entry.toLowerCase() !== mailbox.toLowerCase())
-                                                                    const nextMailboxes = dedupeStringsCaseInsensitive(next)
+                                                                        : current.filter((entry) => mailboxIdentity(entry) !== mailboxIdentity(mailbox))
+                                                                    const nextMailboxes = dedupeMailboxes(next)
                                                                     const nextScope = nextMailboxes.length > 0 ? 'mailboxes' : 'all'
                                                                     return { ...prev, scope: nextScope, mailboxes: nextMailboxes }
                                                                 })
@@ -3442,6 +3798,8 @@ const DashboardPage = () => {
                                 <input
                                     className="db-advanced-search-input"
                                     type="text"
+                                    aria-label={t('Keywords')}
+                                    placeholder='from:alice AND text:"weekly report"'
                                     value={advancedSearchDraft.keywords}
                                     onChange={(e) => setAdvancedSearchDraft((prev) => ({ ...prev, keywords: e.target.value }))}
                                 />
@@ -3511,47 +3869,58 @@ const DashboardPage = () => {
                 </div>
             )}
             {settingsPageOpen && (
-                <SettingsPage 
-                    onClose={() => setSettingsPageOpen(false)} 
-                    accountId={accountId} 
-                    onRefreshAccount={() => fetchAccount(accountId)}
-                />
+                <Suspense fallback={null}>
+                    <SettingsPage
+                        onClose={() => setSettingsPageOpen(false)}
+                        accountId={accountId}
+                        onRefreshAccount={() => fetchAccount(accountId)}
+                    />
+                </Suspense>
             )}
         </div>
     )
 }
 
 function MailSection({
+    quickReplyRequested, setQuickReplyRequested,
     injectedMainBar,
     injectedAppsBar,
     appLayout,
     onExternalLink,
     accountId,
     accountEmail,
+    activeSnoozes,
+    saveSnoozes,
     backendReachable,
+    keyringBlocked,
     networkOnline,
     listMode,
     activeSearch,
+    threadViewEnabled,
     onClearSearch,
+    onSearchBySender,
     onSelectFolder,
 	    ensureImapConnected,
 	    folders, labels, mailboxRoles = {}, noselectMailboxes = [], selectedFolder, setSelectedFolder, mails, setMails,
-	    selectedMail, setSelectedMail, mailContent, setMailContent, loadingMails, loadingContent, setLoadingContent,
+    selectedMail, setSelectedMail, mailContent, setMailContent, loadingMails, loadingContent, setLoadingContent,
 	    connecting, loadMailsFromCache, syncMailsFromRemote, prefetchInlineAssets, isSyncing, setIsSyncing,
 	    openMail, detachMailToWindow, detachMailToWindowFromList, iframeRef, getShortTime,
     currentPage, setCurrentPage, maxPage: _maxPage, perPage, setPerPage,
     isMailFullscreen, toggleMailFullscreen,
-    deleteMailsOptimistic, moveMailsOptimistic, setMailsSeenState, queueAction, createMailbox,
+    deleteMailsOptimistic, moveMailsOptimistic, setMailsSeenState, setMailStar, queueAction, createMailbox,
     canUseRemoteMail, remoteMailAvailable, inlineComposeSession, setInlineComposeSession, sendComposedMail, saveComposeDraft, enqueueUndoableAction,
-    tabs, setTabs, activeTabId, setActiveTabId, tabContents, setTabContents, loadingTab, setLoadingTab,     nextTabId,
+    tabs, setTabs, activeTabId, setActiveTabId, tabContents, setTabContents, nextTabId,
     accountForm,
     mailboxCounts,
     mailboxCountDisplayMode,
     appMenuVisible,
     setAppMenuVisible,
     toolbarStyle,
+    shortcutsBlocked,
+    markAsReadDelaySeconds,
 }) {
     const { t } = useTranslation()
+    const readingSettings = useMailReadingSettings()
     const hasFolderAccess = folders.length > 0
     const hasMailSource = canUseRemoteMail || hasFolderAccess
     const safeToolbarStyle = normalizeToolbarStyle(toolbarStyle)
@@ -3694,6 +4063,72 @@ function MailSection({
     const isMailboxesRight = layoutRegions.mailboxes === 'right'
     const isMaillistRight = layoutRegions.maillist === 'right'
 
+    const [snoozeDraft, setSnoozeDraft] = useState(null)
+    const snoozeDialog = useRef(null)
+    useEffect(() => {
+        const dialog = snoozeDialog.current
+        if (!dialog || !snoozeDraft) return
+        if (!dialog.open) dialog.showModal()
+    }, [snoozeDraft])
+    const saveSnooze = (event) => {
+        event.preventDefault()
+        if (snoozeDraft.accountId !== accountId) {
+            setSnoozeDraft(null)
+            return
+        }
+        const until = new Date(snoozeDraft.date).getTime()
+        if (!(until > Date.now())) {
+            window.alert(t('Choose a future snooze time.'))
+            return
+        }
+        if (!saveSnoozes([...activeSnoozes.filter((entry) => entry.key !== snoozeDraft.key),
+            { key: snoozeDraft.key, subject: snoozeDraft.subject, until }])) return
+        if (mailKey(selectedMail, selectedFolder) === snoozeDraft.key) {
+            setSelectedMail(null)
+            setMailContent(null)
+        }
+        setSnoozeDraft(null)
+    }
+
+    const spamStorageKey = `spam_feedback_${accountId}`
+    const [spamFeedback, setSpamFeedback] = useState(null)
+    const spamExamples = useMemo(() => {
+        if (spamFeedback?.key === spamStorageKey) return spamFeedback.examples
+        try {
+            const values = JSON.parse(localStorage.getItem(spamStorageKey) || '[]')
+            return Array.isArray(values) ? values.filter((value) => value && typeof value.key === 'string') : []
+        } catch {
+            return []
+        }
+    }, [spamFeedback, spamStorageKey])
+    const spamLabels = useMemo(() => new Map(spamExamples.map((entry) => [entry.key, entry])), [spamExamples])
+    const spamModel = useMemo(() => buildSpamModel(spamExamples), [spamExamples])
+    const trainSpamFilter = async (mail, label) => {
+        const key = mailKey(mail, selectedFolder)
+        const mailbox = mail.mailbox || selectedFolder || 'INBOX'
+        const content = await fetchMessageContent(accountId, mail, mailbox, canUseRemoteMail).catch(() => null)
+        const body = content?.plain_body?.trim() || (content?.html_body
+            ? new DOMParser().parseFromString(content.html_body, 'text/html').body.textContent
+            : '')
+        const features = spamFeatures(mail, body || '')
+        try {
+            const response = await fetch(apiUrl(`/api/offline/${accountId}/spam-feedback`), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ key, spam: label === 'spam', features }),
+            })
+            if (!response.ok) throw new Error()
+            // The existing suspected-spam view also uses the feedback locally.
+            const examples = JSON.parse(localStorage.getItem(spamStorageKey) || '[]')
+            const next = [...(Array.isArray(examples) ? examples.filter((entry) => entry?.key !== key) : []),
+                { key, label, features: features.filter((feature) => !feature.startsWith('body:')) }].slice(-MAX_SPAM_EXAMPLES)
+            localStorage.setItem(spamStorageKey, JSON.stringify(next))
+            setSpamFeedback({ key: spamStorageKey, examples: next })
+        } catch {
+            window.alert(t('Could not save spam feedback.'))
+        }
+    }
+
     const visibleMails = useMemo(() => {
         const copy = Array.isArray(mails) ? mails.slice() : []
         const accountEmailNormalized = normalizeMailText(accountEmail)
@@ -3708,7 +4143,10 @@ function MailSection({
         const cmpText = (left, right) => left.localeCompare(right, undefined, { sensitivity: 'base' })
         const applyDirection = (value) => (sortDirection === 'asc' ? value : -value)
 
+        const snoozedKeys = new Set(activeSnoozes.map(({ key }) => key))
         const filtered = copy.filter((mail) => {
+            if (listMode !== 'search' && snoozedKeys.has(mailKey(mail, selectedFolder))) return false
+            if (activeFilter === 'suspectedSpam') return isLikelySpam(mail, mailKey(mail, selectedFolder), spamLabels, spamModel)
             if (activeFilter === 'unread') return mail.seen !== true
             if (activeFilter === 'toMe') {
                 if (!accountEmailNormalized) return false
@@ -3745,9 +4183,9 @@ function MailSection({
             return uidNum(b) - uidNum(a)
         })
         return filtered
-    }, [accountEmail, activeFilter, mails, sortBy, sortDirection])
+    }, [accountEmail, activeFilter, activeSnoozes, listMode, mails, selectedFolder, sortBy, sortDirection, spamLabels, spamModel])
 
-    const threadedEnabled = listMode !== 'search'
+    const threadedEnabled = threadViewEnabled && listMode !== 'search'
     useEffect(() => {
         if (threadedEnabled) return
         setActiveThreadReaderId(null)
@@ -3758,14 +4196,14 @@ function MailSection({
         const threadByMailId = new Map()
         threads.forEach((thread) => {
             ;(thread?.mails || []).forEach((mail) => {
-                if (mail?.id != null) threadByMailId.set(String(mail.id), thread)
+                if (mail?.id != null) threadByMailId.set(mailKey(mail, selectedFolder), thread)
             })
         })
         return { threads, threadByMailId }
     }, [threadedEnabled, visibleMails, selectedFolder])
 
     const visibleThreads = threadData.threads
-    const selectedThread = selectedMail ? threadData.threadByMailId.get(String(selectedMail.id)) : null
+    const selectedThread = selectedMail ? threadData.threadByMailId.get(mailKey(selectedMail, selectedFolder)) : null
     const showThreadReader = !!(threadedEnabled && selectedThread && activeThreadReaderId && String(activeThreadReaderId) === String(selectedThread.id))
 
     useEffect(() => {
@@ -3781,25 +4219,20 @@ function MailSection({
     const filteredMaxPage = Math.max(1, Math.ceil(itemCount / perPageValue))
     const displayPage = Math.min(currentPage, filteredMaxPage)
     const pageStart = (displayPage - 1) * perPageValue
-    const pagedVisibleMails = threadedEnabled ? [] : visibleMails.slice(pageStart, pageStart + perPageValue)
-    const pagedVisibleThreads = threadedEnabled ? visibleThreads.slice(pageStart, pageStart + perPageValue) : []
+    const pagedVisibleMails = useMemo(
+        () => (threadedEnabled ? [] : visibleMails.slice(pageStart, pageStart + perPageValue)),
+        [pageStart, perPageValue, threadedEnabled, visibleMails],
+    )
+    const pagedVisibleThreads = useMemo(
+        () => (threadedEnabled ? visibleThreads.slice(pageStart, pageStart + perPageValue) : []),
+        [pageStart, perPageValue, threadedEnabled, visibleThreads],
+    )
     const selectedGlobalIndex = useMemo(() => {
         if (!selectedMail) return -1
-        const selectedKey = String(selectedMail?.id ?? '')
-        if (!selectedKey) return -1
-        return visibleMails.findIndex((mail) => String(mail?.id ?? '') === selectedKey)
-    }, [selectedMail, visibleMails])
+        return visibleMails.findIndex((mail) => sameMail(mail, selectedMail, selectedFolder))
+    }, [selectedFolder, selectedMail, visibleMails])
 
     const selectedPage = selectedGlobalIndex >= 0 ? Math.floor(selectedGlobalIndex / perPageValue) + 1 : 1
-    const selectedPageStart = (selectedPage - 1) * perPageValue
-    const selectedIndexInPage = selectedGlobalIndex >= 0 ? (selectedGlobalIndex - selectedPageStart + 1) : 0
-    const selectedPageCount = selectedGlobalIndex >= 0
-        ? visibleMails.slice(selectedPageStart, selectedPageStart + perPageValue).length
-        : 0
-    const prevMail = selectedGlobalIndex > 0 ? visibleMails[selectedGlobalIndex - 1] : null
-    const nextMail = selectedGlobalIndex >= 0 && selectedGlobalIndex < visibleMails.length - 1
-        ? visibleMails[selectedGlobalIndex + 1]
-        : null
 
     const selectedThreadGlobalIndex = useMemo(() => {
         if (!threadedEnabled || !selectedThread?.id) return -1
@@ -3809,33 +4242,13 @@ function MailSection({
         ? Math.floor(selectedThreadGlobalIndex / perPageValue) + 1
         : 1
 
-    const selectedThreadIndex = useMemo(() => {
-        if (!threadedEnabled || !selectedThread) return -1
-        return (selectedThread.mails || []).findIndex((m) => String(m?.id ?? '') === String(selectedMail?.id ?? ''))
-    }, [selectedMail?.id, selectedThread, threadedEnabled])
-    const selectedThreadCount = threadedEnabled && selectedThread ? (selectedThread.mails || []).length : 0
-    const latestThreadMail = threadedEnabled && selectedThreadCount > 0
-        ? selectedThread.mails[selectedThreadCount - 1]
-        : null
-    const selectedIsThreadAnchor = !!(latestThreadMail && selectedMail && String(selectedMail.id) === String(latestThreadMail.id))
-    const prevThreadMail = threadedEnabled && selectedThreadIndex > 0 ? selectedThread.mails[selectedThreadIndex - 1] : null
-    const nextThreadMail = threadedEnabled && selectedThread && selectedThreadIndex >= 0 && selectedThreadIndex < selectedThreadCount - 1
-        ? selectedThread.mails[selectedThreadIndex + 1]
-        : null
-
     const fetchMailContentForThreadReader = useCallback(async (mail) => {
         if (!mail || !accountId || !backendReachable) return null
         try {
             const mailbox = mail?.mailbox || selectedFolder || 'INBOX'
-            let endpoint = `/api/offline/${accountId}/local-content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-            let res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-            if (!res.ok && canUseRemoteMail) {
-                endpoint = `/api/mail/${accountId}/content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-                res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-            }
-            if (!res.ok) return null
-            let data = await res.json()
-            const html = await prefetchInlineAssets(mail.id, mailbox)
+            let data = await fetchMessageContent(accountId, mail, mailbox, canUseRemoteMail)
+            if (!data) return null
+            const html = await prefetchInlineAssets(mail.id, mailbox, mail.uid_validity)
             if (html) data = { ...data, html_body: html }
             return data
         } catch {
@@ -3844,7 +4257,7 @@ function MailSection({
     }, [accountId, backendReachable, canUseRemoteMail, prefetchInlineAssets, selectedFolder])
 
     const toggleThreadReaderMail = useCallback((mail) => {
-        const id = String(mail?.id ?? '')
+        const id = mailKey(mail, selectedFolder)
         if (!id) return
         const wasOpen = threadReaderOpenIds.has(id)
         setThreadReaderOpenIds((prev) => {
@@ -3873,7 +4286,7 @@ function MailSection({
                 return next
 	            })
 	        })
-	    }, [fetchMailContentForThreadReader, threadReaderContentByIdSafe, threadReaderLoadingIds, threadReaderOpenIds])
+	    }, [fetchMailContentForThreadReader, selectedFolder, threadReaderContentByIdSafe, threadReaderLoadingIds, threadReaderOpenIds])
 
     useEffect(() => {
         if (!showThreadReader || !selectedThread?.id) {
@@ -3887,12 +4300,17 @@ function MailSection({
         setThreadReaderContentById({})
     }, [selectedThread?.id, showThreadReader])
 
+    const selectedMessageKey = mailKey(selectedMail, selectedFolder)
     useEffect(() => {
-        if (!threadedEnabled || !showThreadReader) return
-        const id = String(selectedMail?.id ?? '')
-        if (!id || !mailContent || String(mailContent.id) !== id) return
-        setThreadReaderContentById((prev) => ({ ...(prev || {}), [id]: mailContent }))
-    }, [mailContent, selectedMail?.id, showThreadReader, threadedEnabled])
+        if (showThreadReader && selectedMessageKey) {
+            setThreadReaderOpenIds(new Set([selectedMessageKey]))
+        }
+    }, [selectedMessageKey, selectedThread?.id, showThreadReader])
+
+    useEffect(() => {
+        if (!threadedEnabled || !showThreadReader || !selectedMessageKey || !mailContent) return
+        setThreadReaderContentById((prev) => ({ ...(prev || {}), [selectedMessageKey]: mailContent }))
+    }, [mailContent, selectedMessageKey, showThreadReader, threadedEnabled])
 
     const pagedSelectableMails = useMemo(() => {
         if (!threadedEnabled) return pagedVisibleMails
@@ -3904,18 +4322,16 @@ function MailSection({
         })
         return out
     }, [pagedVisibleMails, pagedVisibleThreads, threadedEnabled])
-    const selectedIdSet = selectedMailIds
     const actionableMails = useMemo(() => {
-        if (selectMode && selectedIdSet.size > 0) {
-            return mails.filter((mail) => selectedIdSet.has(mail.id))
+        if (selectMode && selectedMailIds.size > 0) {
+            return mails.filter((mail) => selectedMailIds.has(mailKey(mail, selectedFolder)))
         }
         if (selectedMail) return [selectedMail]
         return []
-    }, [mails, selectMode, selectedIdSet, selectedMail])
-    const actionableMailIds = actionableMails.map((mail) => mail.id)
+    }, [mails, selectMode, selectedFolder, selectedMailIds, selectedMail])
+    const actionableMailIds = actionableMails.map((mail) => mailKey(mail, selectedFolder))
     const hasAnyActionMail = actionableMails.length > 0
-    const hasMultipleActionMails = actionableMails.length > 1
-    const canForwardActionMail = actionableMails.length === 1
+    const canForwardActionMail = hasAnyActionMail
     const canOpenActionMail = actionableMails.length === 1
     const allActionMailsSeen = hasAnyActionMail && actionableMails.every((mail) => mail.seen === true)
     const homeReplyLabel = 'Reply'
@@ -3946,10 +4362,12 @@ function MailSection({
         [labels],
     )
     const selectionRequiredTitle = hasAnyActionMail ? undefined : 'Select a mail first'
-    const forwardSelectionTitle = canForwardActionMail ? undefined : (hasAnyActionMail ? 'Select a single mail to forward' : selectionRequiredTitle)
+    const forwardSelectionTitle = canForwardActionMail ? undefined : selectionRequiredTitle
     const openActionTitle = canOpenActionMail ? undefined : (hasAnyActionMail ? 'Select a single mail to open' : selectionRequiredTitle)
 
-    const formatMailDateLong = (dateValue) => {
+    // Memoised: six of the callbacks below list it as a dependency, so a fresh
+    // identity each render would rebuild all of them every time.
+    const formatMailDateLong = useCallback((dateValue) => {
         if (!dateValue) return ''
         const dt = new Date(dateValue)
         if (Number.isNaN(dt.getTime())) return dateValue
@@ -3965,7 +4383,7 @@ function MailSection({
         if (typeof hour12 === 'boolean') options.hour12 = hour12
 
         return new Intl.DateTimeFormat(undefined, options).format(dt)
-    }
+    }, [])
 
     const createEmptyComposeDraft = useCallback((draft = {}) => normalizeComposeDraft(draft), [])
     const closeComposeExitPrompt = useCallback(() => {
@@ -3982,24 +4400,14 @@ function MailSection({
 
     const loadMailContentForDraft = useCallback(async (mail) => {
         if (!mail) return null
-        if (selectedMail?.id === mail.id && mailContent) return mailContent
+        if (sameMail(selectedMail, mail, selectedFolder) && mailContent) return mailContent
 
         try {
             const mailbox = mail?.mailbox || selectedFolder || 'INBOX'
-            let endpoint = `/api/offline/${accountId}/local-content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-            let res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-            if (!res.ok && canUseRemoteMail) {
-                endpoint = `/api/mail/${accountId}/content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-                res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-            }
-            if (res.ok) {
-                return await res.json()
-            }
+            return await fetchMessageContent(accountId, mail, mailbox, canUseRemoteMail)
         } catch {
             return null
         }
-
-        return null
     }, [accountId, canUseRemoteMail, mailContent, selectedFolder, selectedMail])
 
     const fetchReplySeed = useCallback(async (mail) => {
@@ -4007,12 +4415,12 @@ function MailSection({
         const mailbox = mail?.mailbox || selectedFolder || 'INBOX'
         const candidates = canUseRemoteMail
             ? [
-                `/api/mail/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
-                `/api/offline/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
+                `/api/mail/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
+                `/api/offline/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
             ]
             : [
-                `/api/offline/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
-                `/api/mail/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
+                `/api/offline/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
+                `/api/mail/${accountId}/reply-seed/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
             ]
 
         for (const endpoint of candidates) {
@@ -4029,6 +4437,11 @@ function MailSection({
 
     const hydrateComposeDraftFromSavedMail = useCallback((mail, content) => createEmptyComposeDraft({
         draftId: content?.id || mail?.id,
+        draftMailbox: mail?.mailbox || selectedFolder,
+        draftUidValidity: mail?.uid_validity,
+        scheduledSendAt: content?.draft_send_options?.scheduled_send_at,
+        requestReadReceipt: content?.draft_send_options?.request_read_receipt,
+        requestDeliveryReceipt: content?.draft_send_options?.request_delivery_receipt,
         source: 'draft',
         composeSurface: 'inline',
         from: content?.from_address || accountEmail || '',
@@ -4053,7 +4466,7 @@ function MailSection({
             : [],
         showCc: !!(content?.cc || '').trim(),
         showBcc: !!(content?.bcc || '').trim(),
-    }), [accountEmail, createEmptyComposeDraft])
+    }), [accountEmail, createEmptyComposeDraft, selectedFolder])
 
     const closeComposeTab = useCallback((tabId) => {
         setTabs((prev) => prev.filter((tab) => tab.id !== tabId))
@@ -4119,7 +4532,16 @@ function MailSection({
 
     const openComposeInTab = useCallback((sessionOrDraft, fallbackSource = 'new') => {
         const source = sessionOrDraft?.source || fallbackSource
-        const normalizedDraft = createEmptyComposeDraft(sessionOrDraft?.draft || sessionOrDraft)
+        let recoveredDraft = sessionOrDraft?.draft || sessionOrDraft
+        try {
+            const key = `compose_recovery_${accountId || 'default'}_tab`
+            const recovered = JSON.parse(localStorage.getItem(key) || 'null')
+            if (!isComposeDraftDirty(recoveredDraft) && recovered?.draft && Date.now() - Number(recovered.savedAt || 0) < 7 * 86400000) {
+                if (window.confirm(t('A recovered draft is available. Restore it?'))) recoveredDraft = recovered.draft
+                else localStorage.removeItem(key)
+            }
+        } catch { /* recovery is best effort */ }
+        const normalizedDraft = createEmptyComposeDraft(recoveredDraft)
         const draft = { ...normalizedDraft, composeSurface: 'tab' }
         const sourceId = sessionOrDraft?.id || null
         nextTabId.current += 1
@@ -4133,17 +4555,45 @@ function MailSection({
         if (sourceId && inlineComposeSession?.id === sourceId) {
             setInlineComposeSession(null)
         }
-    }, [createEmptyComposeDraft, inlineComposeSession, nextTabId, setActiveTabId, setInlineComposeSession, setMailContent, setSelectedMail, setTabs])
+    }, [accountId, createEmptyComposeDraft, inlineComposeSession, nextTabId, setActiveTabId, setInlineComposeSession, setMailContent, setSelectedMail, setTabs, t])
 
-    const openComposeWindow = useCallback(async (sessionOrDraft, fallbackSource = 'new') => {
+    const openLinkedComposeTab = useCallback(() => {
+        if (!inlineComposeSession) return
+        const draft = inlineComposeSession.draft
+        const syncId = draft.syncId || crypto.randomUUID()
+        const existing = tabs.find((tab) => tab.linkedPanel && tab.draft.syncId === syncId)
+        if (existing) {
+            setActiveTabId(existing.id)
+            return
+        }
+        nextTabId.current += 1
+        const tabId = `tab-${nextTabId.current}`
+        setInlineComposeSession((current) => current?.id === inlineComposeSession.id
+            ? { ...current, draft: { ...current.draft, syncId } } : current)
+        setTabs((previous) => [...previous, {
+            id: tabId, kind: 'compose', linkedPanel: true, source: inlineComposeSession.source,
+            draft: { ...draft, syncId, composeSurface: 'tab' },
+        }])
+        setActiveTabId(tabId)
+    }, [inlineComposeSession, nextTabId, setActiveTabId, setInlineComposeSession, setTabs, tabs])
+
+    const openComposeWindow = useCallback(async (sessionOrDraft, fallbackSource = 'new', linkedEditor = false) => {
         if (!accountId) return false
         try {
-            const { invoke } = await import('@tauri-apps/api/core')
             nextComposeWindowId.current += 1
             const label = `compose-${nextComposeWindowId.current}`
             const source = sessionOrDraft?.source || fallbackSource
             const normalizedDraft = createEmptyComposeDraft(sessionOrDraft?.draft || sessionOrDraft)
-            const draft = { ...normalizedDraft, composeSurface: 'window' }
+            const syncId = linkedEditor ? normalizedDraft.syncId || crypto.randomUUID() : normalizedDraft.syncId
+            const draft = { ...normalizedDraft, syncId, composeSurface: 'window' }
+            if (linkedEditor) {
+                if (sessionOrDraft.id === inlineComposeSession?.id) {
+                    setInlineComposeSession((current) => current?.id === sessionOrDraft.id
+                        ? { ...current, draft: { ...current.draft, syncId } } : current)
+                } else {
+                    updateComposeTabDraft(sessionOrDraft.id, (current) => ({ ...current, syncId }))
+                }
+            }
 
             const composeDataObj = {
                 accountId,
@@ -4151,6 +4601,7 @@ function MailSection({
                 source,
                 draft,
                 baselineDraft: sessionOrDraft?.baselineDraft || normalizedDraft,
+                linkedEditor,
             }
             const composeDataJson = JSON.stringify(composeDataObj)
 
@@ -4165,6 +4616,7 @@ function MailSection({
                 composeDataJson,
             })
 
+            if (linkedEditor) return true
             if (sessionOrDraft?.id && inlineComposeSession?.id === sessionOrDraft.id) {
                 setInlineComposeSession(null)
             } else if (sessionOrDraft?.id) {
@@ -4181,7 +4633,7 @@ function MailSection({
             console.error('Failed to open compose window:', error)
             return false
         }
-    }, [accountEmail, accountId, closeComposeTab, createEmptyComposeDraft, inlineComposeSession, setInlineComposeSession, setMailContent, setSelectedMail, tabs])
+    }, [accountEmail, accountId, closeComposeTab, createEmptyComposeDraft, inlineComposeSession, setInlineComposeSession, setMailContent, setSelectedMail, tabs, updateComposeTabDraft])
 
     const openInlineCompose = useCallback(({ source = 'new', draft = {} }, options = {}) => {
         const preserveExisting = options?.preserveExisting !== false
@@ -4189,7 +4641,17 @@ function MailSection({
             openComposeInTab(inlineComposeSession, inlineComposeSession.source)
         }
 
-        const normalizedDraft = createEmptyComposeDraft(draft)
+        let composeDraft = draft
+        try {
+            const recoveryKey = `compose_recovery_${accountId || 'default'}_inline`
+            const recovery = JSON.parse(localStorage.getItem(recoveryKey) || 'null')
+            const isBlank = !isComposeDraftDirty(draft)
+            if (isBlank && recovery?.draft && Date.now() - Number(recovery.savedAt || 0) < 7 * 86400000) {
+                if (window.confirm(t('A recovered draft is available. Restore it?'))) composeDraft = recovery.draft
+                else localStorage.removeItem(recoveryKey)
+            }
+        } catch { /* recovery is best effort */ }
+        const normalizedDraft = createEmptyComposeDraft(composeDraft)
         setInlineComposeSession({
             id: createComposeSessionId(),
             kind: 'compose',
@@ -4203,7 +4665,7 @@ function MailSection({
         if (isMailFullscreen) {
             toggleMailFullscreen()
         }
-    }, [createEmptyComposeDraft, inlineComposeSession, isMailFullscreen, openComposeInTab, setActiveTabId, setInlineComposeSession, setMailContent, setSelectedMail, toggleMailFullscreen])
+    }, [accountId, createEmptyComposeDraft, inlineComposeSession, isMailFullscreen, openComposeInTab, setActiveTabId, setInlineComposeSession, setMailContent, setSelectedMail, t, toggleMailFullscreen])
 
     const openImportedMailInCompose = useCallback((content) => {
         if (!content) return
@@ -4237,17 +4699,6 @@ function MailSection({
         }, { preserveExisting: false })
     }, [accountEmail, openInlineCompose])
 
-    // Cross-feature navigation: let Contacts/Mail hand work to Calendar/Todo by
-    // switching the active workspace (the target section then drains its own
-    // prefill queue). See utils/crossLinks.js.
-    useEffect(() => {
-        const unsubscribe = subscribeNavigate((section) => {
-            if (['mail', 'calendar', 'contacts', 'todo'].includes(section)) {
-                setActiveSection(section)
-            }
-        })
-        return unsubscribe
-    }, [])
 
     // Handle `mailto:` deep links: open a prefilled compose surface. Drains any
     // links queued before the dashboard mounted (cold start) and receives new
@@ -4274,11 +4725,12 @@ function MailSection({
                     cc: ccList.join(', '),
                     bcc: mailtoDraft.bcc || '',
                     subject: mailtoDraft.subject || '',
+                    attachments: mailtoDraft.attachments,
                     plainBody,
                     showCc: ccList.length > 0,
                     showBcc: Boolean(mailtoDraft.bcc),
                 },
-            }, { preserveExisting: false })
+            }, { preserveExisting: Boolean(mailtoDraft.attachments?.length) })
         })
         return unsubscribe
     }, [accountId, accountEmail, openInlineCompose])
@@ -4303,7 +4755,14 @@ function MailSection({
                 )
                 markDefaultPromptShown()
                 if (confirmed && !cancelled) {
-                    await setAsDefaultMailClient()
+                    const outcome = await setAsDefaultMailClient()
+                    // Windows can only register us and open its Default apps
+                    // page; say so rather than leaving the user thinking it is
+                    // done. Same for a desktop that needs a re-login.
+                    if (!outcome.isDefault && outcome.message && !cancelled) {
+                        const { message } = await import('@tauri-apps/plugin-dialog')
+                        await message(outcome.message, { title: t('Default Email App'), kind: 'info' })
+                    }
                 }
             } catch (error) {
                 console.error('Default mail prompt failed:', error)
@@ -4321,14 +4780,18 @@ function MailSection({
         const isDraftMailbox = mailboxRoles[mailbox] === 'drafts' || folderInfo(mailbox).label === 'Drafts'
         if (isDraftMailbox) {
             const content = await loadMailContentForDraft(mail)
+            if (!content) {
+                window.alert(t('Could not load the saved draft.'))
+                return
+            }
             openInlineCompose({
                 source: 'draft',
                 draft: hydrateComposeDraftFromSavedMail(mail, content),
-            }, { preserveExisting: false })
+            })
             return
         }
         await openMail(mail)
-    }, [hydrateComposeDraftFromSavedMail, loadMailContentForDraft, mailboxRoles, openInlineCompose, openMail, selectedFolder])
+    }, [hydrateComposeDraftFromSavedMail, loadMailContentForDraft, mailboxRoles, openInlineCompose, openMail, selectedFolder, t])
 
     const enqueueDelayedSend = useCallback(({ draft, target, onAfterClose, onUndoRestore, onCommitted }) => {
         let payload
@@ -4342,7 +4805,7 @@ function MailSection({
             window.alert('Please add at least one recipient.')
             return false
         }
-        const undoSeconds = getComposeSettings(accountId).undoSendSeconds
+        const undoSeconds = draft.scheduledSendAt ? 0 : getComposeSettings(accountId).undoSendSeconds
 
         // Undo window disabled: close the surface and send right away.
         if (undoSeconds <= 0) {
@@ -4355,6 +4818,7 @@ function MailSection({
                         restoreComposeTarget(target, draft)
                         return
                     }
+                    try { localStorage.removeItem(`compose_recovery_${accountId || 'default'}_${target?.type === 'inline' ? 'inline' : 'tab'}`) } catch { /* ignore */ }
                     await onCommitted?.()
                 } catch (error) {
                     window.alert(error?.message || 'Failed to send email.')
@@ -4365,11 +4829,11 @@ function MailSection({
         }
 
         enqueueUndoableAction({
-            label: `Mail will be sent in ${undoSeconds} second${undoSeconds === 1 ? '' : 's'}`,
+            label: t('Mail will be sent in {{count}} seconds.', { count: undoSeconds }),
             variant: 'warning',
             durationMs: undoSeconds * 1000,
-            commitLabel: 'Send now',
-            undoLabel: 'Undo',
+            commitLabel: t('Send now'),
+            undoLabel: t('Undo'),
             apply: () => {
                 closeComposeTarget(target)
                 onAfterClose?.()
@@ -4384,11 +4848,12 @@ function MailSection({
                     restoreComposeTarget(target, draft)
                     return
                 }
+                try { localStorage.removeItem(`compose_recovery_${accountId || 'default'}_${target?.type === 'inline' ? 'inline' : 'tab'}`) } catch { /* ignore */ }
                 await onCommitted?.()
             },
         })
         return true
-    }, [accountEmail, accountId, closeComposeTarget, enqueueUndoableAction, restoreComposeTarget, sendComposedMail])
+    }, [accountEmail, accountId, closeComposeTarget, enqueueUndoableAction, restoreComposeTarget, sendComposedMail, t])
 
     const requestComposeExit = useCallback(({ target, draft, intent = 'discard', pendingMail = null, baselineDraft = null }) => {
         const hasMeaningfulChanges = baselineDraft
@@ -4413,7 +4878,7 @@ function MailSection({
             intent,
             pendingMail,
         })
-    }, [closeComposeTarget, openMailOrDraft, setMailContent, setSelectedMail])
+    }, [closeComposeTarget, openMailOrDraft, setLoadingContent, setMailContent, setSelectedMail])
 
     const continueComposeExitIntent = useCallback(async (prompt) => {
         if (prompt?.intent === 'open_mail' && prompt.pendingMail) {
@@ -4424,7 +4889,7 @@ function MailSection({
             setMailContent(null)
             setLoadingContent(false)
         }
-    }, [openMailOrDraft, setMailContent, setSelectedMail])
+    }, [openMailOrDraft, setLoadingContent, setMailContent, setSelectedMail])
 
     const handleComposeExitAction = useCallback(async (action) => {
         if (!composeExitPrompt) return
@@ -4453,6 +4918,7 @@ function MailSection({
 
             if (action === 'discard') {
                 closeComposeTarget(prompt.target)
+                try { localStorage.removeItem(`compose_recovery_${accountId || 'default'}_${prompt.target?.type === 'inline' ? 'inline' : 'tab'}`) } catch { /* ignore */ }
                 closeComposeExitPrompt()
                 await continueComposeExitIntent(prompt)
                 return
@@ -4461,6 +4927,7 @@ function MailSection({
             if (action === 'save') {
                 await saveComposeDraft(prompt.draft)
                 closeComposeTarget(prompt.target)
+                try { localStorage.removeItem(`compose_recovery_${accountId || 'default'}_${prompt.target?.type === 'inline' ? 'inline' : 'tab'}`) } catch { /* ignore */ }
                 closeComposeExitPrompt()
                 await continueComposeExitIntent(prompt)
             }
@@ -4470,11 +4937,11 @@ function MailSection({
         } finally {
             setComposeActionBusy(false)
         }
-    }, [closeComposeExitPrompt, closeComposeTarget, composeExitPrompt, continueComposeExitIntent, enqueueDelayedSend, saveComposeDraft])
+    }, [accountId, closeComposeExitPrompt, closeComposeTarget, composeExitPrompt, continueComposeExitIntent, enqueueDelayedSend, saveComposeDraft])
 
-    const attemptOpenMail = useCallback(async (mail) => {
+    const attemptOpenMail = useCallback(async (mail, threadId = null) => {
         if (!mail) return
-        setActiveThreadReaderId(null)
+        setActiveThreadReaderId(threadId)
         if (!inlineComposeSession) {
             await openMailOrDraft(mail)
             return
@@ -4501,38 +4968,6 @@ function MailSection({
         })
     }, [inlineComposeSession, openMailOrDraft, setInlineComposeSession])
 
-    const attemptSelectMailPreview = useCallback(async (mail) => {
-        if (!mail) return
-        if (!inlineComposeSession) {
-            setSelectedMail(mail)
-            setMailContent(null)
-            setLoadingContent(false)
-            return
-        }
-
-        const hasMeaningfulChanges = inlineComposeSession?.baselineDraft
-            ? isComposeDraftModified(inlineComposeSession.draft, inlineComposeSession.baselineDraft)
-            : isComposeDraftDirty(inlineComposeSession.draft)
-        if (!hasMeaningfulChanges) {
-            setInlineComposeSession(null)
-            setSelectedMail(mail)
-            setMailContent(null)
-            setLoadingContent(false)
-            return
-        }
-
-        setComposeExitPrompt({
-            target: {
-                type: 'inline',
-                id: inlineComposeSession.id,
-                source: inlineComposeSession.source,
-            },
-            draft: inlineComposeSession.draft,
-            intent: 'select_mail',
-            pendingMail: mail,
-        })
-    }, [inlineComposeSession, setInlineComposeSession, setMailContent, setSelectedMail])
-
     const composeDraft = useCallback((draft, source = 'new') => {
         openInlineCompose({ source, draft })
     }, [openInlineCompose])
@@ -4543,12 +4978,12 @@ function MailSection({
         const mailbox = mail?.mailbox || selectedFolder || 'INBOX'
         const candidates = canUseRemoteMail
             ? [
-                `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
-                `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
+                `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
+                `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
             ]
             : [
-                `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
-                `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?mailbox=${encodeURIComponent(mailbox)}`,
+                `/api/offline/${accountId}/local-raw/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
+                `/api/mail/${accountId}/raw/${encodeURIComponent(mail.id)}?${mailQuery(mailbox, mail.uid_validity)}`,
             ]
 
         for (const endpoint of candidates) {
@@ -4858,14 +5293,6 @@ function MailSection({
         }
     }, [inlineComposeSession, selectedMail])
 
-    const buildMultiMailSummary = (mailList) => (
-        mailList.map((mail) => {
-            const sender = mail.name || mail.address || 'Unknown'
-            const subject = mail.subject || '(No Subject)'
-            return `- ${sender}: ${subject}`
-        }).join('\n')
-    )
-
     const buildLabelSelectionStates = useCallback((targetMails) => {
         const mailsToCheck = Array.isArray(targetMails) ? targetMails.filter(Boolean) : []
         if (mailsToCheck.length === 0) return []
@@ -4913,95 +5340,24 @@ function MailSection({
         return created ? labelKey : null
     }, [createMailbox, labelNamespacePrefix])
 
-    const toggleLabelsOptimistic = useCallback(async (mailIds, labelKey, shouldAdd) => {
-        const ids = Array.from(new Set((mailIds || []).filter(Boolean)))
-        const trimmedLabel = (labelKey || '').trim()
-        if (ids.length === 0 || !trimmedLabel) return false
-
-        const idSet = new Set(ids)
-        const shouldPruneCurrentView = !shouldAdd && isCurrentLabelMailbox(selectedFolder, trimmedLabel)
-        const previousMails = mails
-        const previousSelectedMail = selectedMail
-        const previousMailContent = mailContent
-        const previousSelectedMailIds = new Set(selectedMailIds)
-        const previousTabs = tabs
-        const previousMailItemMenu = mailItemMenu
-
-        setMails((prev) => {
-            const next = prev
-                .map((mail) => (idSet.has(mail.id) ? toggleMailLabelState(mail, trimmedLabel, shouldAdd) : mail))
-            return shouldPruneCurrentView ? next.filter((mail) => !idSet.has(mail.id)) : next
-        })
-
-        setSelectedMail((prev) => {
-            if (!prev || !idSet.has(prev.id)) return prev
-            if (shouldPruneCurrentView) return null
-            return toggleMailLabelState(prev, trimmedLabel, shouldAdd)
-        })
-
-        if (shouldPruneCurrentView && selectedMail && idSet.has(selectedMail.id)) {
-            setMailContent(null)
+    const toggleLabelsOptimistic = useCallback(async (keys, labelKey, shouldAdd) => {
+        const label = (labelKey || '').trim()
+        if (keys.length === 0 || !label) return false
+        const failed = await queueMailActions(keys, queueAction, shouldAdd ? 'label_add' : 'label_remove', { label })
+        const successful = new Set(keys.filter((key) => !failed.includes(key)))
+        const matches = (mail) => successful.has(mailKey(mail, selectedFolder))
+        const update = (mail) => matches(mail) ? toggleMailLabelState(mail, label, shouldAdd) : mail
+        const prune = !shouldAdd && listMode !== 'search' && isCurrentLabelMailbox(selectedFolder, label)
+        setMails((prev) => prune ? prev.filter((mail) => !matches(mail)) : prev.map(update))
+        setSelectedMail(update)
+        setTabs((prev) => prev.map((tab) => tab.kind === 'mail' ? { ...tab, mail: update(tab.mail) } : tab))
+        setMailItemMenu((prev) => prev ? { ...prev, mail: update(prev.mail) } : prev)
+        if (prune) {
+            setSelectedMailIds((prev) => new Set([...prev].filter((key) => !successful.has(key))))
         }
-
-        if (shouldPruneCurrentView) {
-            setSelectedMailIds((prev) => new Set([...prev].filter((id) => !idSet.has(id))))
-        }
-
-        setTabs((prev) => prev.map((tab) => (
-            tab.kind === 'mail' && idSet.has(tab.mail.id)
-                ? { ...tab, mail: toggleMailLabelState(tab.mail, trimmedLabel, shouldAdd) }
-                : tab
-        )))
-
-        setMailItemMenu((prev) => {
-            if (!prev || !idSet.has(prev.mail.id)) return prev
-            return {
-                ...prev,
-                mail: toggleMailLabelState(prev.mail, trimmedLabel, shouldAdd),
-            }
-        })
-
-        try {
-            const sourceFolder = selectedFolder || 'INBOX'
-            const mailboxById = new Map(
-                mails
-                    .filter((mail) => idSet.has(mail.id))
-                    .map((mail) => [mail.id, mail.mailbox || sourceFolder]),
-            )
-            await Promise.all(ids.map((id) => (
-                queueAction(
-                    shouldAdd ? 'label_add' : 'label_remove',
-                    id,
-                    { label: trimmedLabel },
-                    mailboxById.get(id) || sourceFolder,
-                )
-            )))
-            return true
-        } catch (error) {
-            setMails(previousMails)
-            setSelectedMail(previousSelectedMail)
-            setMailContent(previousMailContent)
-            setSelectedMailIds(previousSelectedMailIds)
-            setTabs(previousTabs)
-            setMailItemMenu(previousMailItemMenu)
-            window.alert(error?.message || 'The label action failed.')
-            return false
-        }
-    }, [
-        mailContent,
-        mailItemMenu,
-        mails,
-        queueAction,
-        selectedFolder,
-        selectedMail,
-        selectedMailIds,
-        setMailContent,
-        setMailItemMenu,
-        setMails,
-        setSelectedMail,
-        setTabs,
-        tabs,
-    ])
+        if (failed.length > 0) window.alert(t('Could not queue {{count}} message actions.', { count: failed.length }))
+        return failed.length === 0
+    }, [listMode, queueAction, selectedFolder, setMails, setSelectedMail, setTabs, t])
 
     const createAndApplyLabel = useCallback(async (mailIds) => {
         const labelKey = promptForNewLabelKey()
@@ -5093,7 +5449,6 @@ function MailSection({
     const labelMenuRef = useRef(null)
     const downloadAsMenuRef = useRef(null)
     const submenuMoreRef = useRef(null)
-    const [isSubmenuMoreOpen, setIsSubmenuMoreOpen] = useState(false)
     const [submenuVisibleCount, setSubmenuVisibleCount] = useState(99)
     const importFileInputRef = useRef(null)
     const mailItemMenuRef = useRef(null)
@@ -5128,7 +5483,7 @@ function MailSection({
 
     const handleMailDragStart = useCallback((event, mail) => {
         if (!event?.dataTransfer || !mail?.id) return
-        const draggedId = mail.id
+        const draggedId = mailKey(mail, selectedFolder)
         const ids = (
             selectedMailIds.size > 0 && selectedMailIds.has(draggedId)
                 ? Array.from(selectedMailIds)
@@ -5165,12 +5520,7 @@ function MailSection({
 
         }
 
-        try {
-            event.dataTransfer.setData('text/plain', ids.join(','))
-        } catch {
-
-        }
-    }, [createMailDragPreview, selectedMailIds])
+    }, [createMailDragPreview, selectedFolder, selectedMailIds])
 
     const handleMailDragEnd = useCallback(() => {
         isDraggingRef.current = false
@@ -5184,7 +5534,6 @@ function MailSection({
     const detachImportedMailToWindow = useCallback(async (mail, content) => {
         if (!accountId || !mail || !content) return
         try {
-            const { invoke } = await import('@tauri-apps/api/core')
             nextImportedMailWindowId.current += 1
             const mailWindowLabel = `import-mail-${nextImportedMailWindowId.current}`
             const mailbox = mail?.mailbox || selectedFolder || 'Imported'
@@ -5192,6 +5541,7 @@ function MailSection({
                 mail,
                 mailContent: content,
                 accountId,
+                accountEmail,
                 mailbox,
                 preferOffline: !canUseRemoteMail,
             }
@@ -5203,7 +5553,7 @@ function MailSection({
         } catch (error) {
             console.error('Failed to open imported mail window:', error)
         }
-    }, [accountId, canUseRemoteMail, selectedFolder])
+    }, [accountEmail, accountId, canUseRemoteMail, selectedFolder])
 
     const syncPopoverPosition = useCallback((
         menuRef,
@@ -5295,6 +5645,10 @@ function MailSection({
             }
         })
         return () => window.cancelAnimationFrame(raf)
+        // mailItemMenu?.style is read but deliberately not a dependency: this
+        // effect writes that same style back, so listing it would re-trigger the
+        // measurement on every clamp.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [clampFloatingMenuPosition, mailItemMenu?.labelMenuOpen, mailItemMenu?.mail, mailItemMenu?.moveMenuOpen])
 
     const toggleMailItemMoveMenu = useCallback((event) => {
@@ -5340,14 +5694,42 @@ function MailSection({
 
     const tabIframeRefs = useRef({})
     const pendingTabLoadsRef = useRef(new Set())
-    const loadingTabCountRef = useRef(0)
+
+    const loadMailTabContent = async (tabId, mail, mailbox) => {
+        if (pendingTabLoadsRef.current.has(tabId)) return
+        pendingTabLoadsRef.current.add(tabId)
+        setTabContents((prev) => {
+            const next = { ...prev }
+            delete next[tabId]
+            return next
+        })
+
+        let content = null
+        try {
+            content = await fetchMessageContent(accountId, mail, mailbox, canUseRemoteMail)
+        } catch (error) {
+            console.error('Failed to load tab message:', error)
+        }
+        if (!pendingTabLoadsRef.current.delete(tabId)) return
+        setTabContents((prev) => ({ ...prev, [tabId]: content }))
+        if (!content) return
+        void prefetchInlineAssets(mail.id, mailbox, mail.uid_validity).then((html) => {
+            if (!html) return
+            setTabContents((prev) => prev[tabId] === content
+                ? { ...prev, [tabId]: { ...content, html_body: html } }
+                : prev)
+        })
+    }
 
     const openMailInTab = async (mail, existingContent) => {
-        if (mail?.id != null) dismissNotificationForMail(mail.id)
         const mailbox = mail?.mailbox || selectedFolder || 'INBOX'
         const isDraftMailbox = mailboxRoles[mailbox] === 'drafts' || folderInfo(mailbox).label === 'Drafts'
         if (isDraftMailbox) {
             const content = existingContent || await loadMailContentForDraft(mail)
+            if (!content) {
+                window.alert(t('Could not load the saved draft.'))
+                return
+            }
             openComposeInTab({
                 source: 'draft',
                 draft: hydrateComposeDraftFromSavedMail(mail, content),
@@ -5357,48 +5739,18 @@ function MailSection({
 
         nextTabId.current += 1
         const tabId = `tab-${nextTabId.current}`
-        pendingTabLoadsRef.current.add(tabId)
 
         // Create + activate the tab immediately so the user doesn't just see the main view ("anasayfa")
-        setTabs((prev) => [...prev, { id: tabId, kind: 'mail', mail, mailbox }])
+        setTabs((prev) => [...prev, { id: tabId, kind: 'mail', mail: { ...mail, mailbox }, mailbox }])
         setActiveTabId(tabId)
         setSelectedMail(null)
         setMailContent(null)
 
-        let content = existingContent
-        if (!content) {
-            loadingTabCountRef.current += 1
-            setLoadingTab(true)
-            try {
-                let endpoint = `/api/offline/${accountId}/local-content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-                let res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-                if (!res.ok && canUseRemoteMail) {
-                    endpoint = `/api/mail/${accountId}/content/${mail.id}?mailbox=${encodeURIComponent(mailbox)}`
-                    res = await fetch(apiUrl(endpoint), { cache: 'no-store' })
-                }
-                if (res.ok) {
-                    content = await res.json()
-                    const html = await prefetchInlineAssets(mail.id, mailbox)
-                    if (html && content) {
-                        content = { ...content, html_body: html }
-                    }
-                }
-            } catch {
-
-            } finally {
-                loadingTabCountRef.current = Math.max(0, loadingTabCountRef.current - 1)
-                if (loadingTabCountRef.current === 0) {
-                    setLoadingTab(false)
-                }
-            }
+        if (existingContent) {
+            setTabContents((prev) => ({ ...prev, [tabId]: existingContent }))
+        } else {
+            await loadMailTabContent(tabId, mail, mailbox)
         }
-        if (mail.seen !== true) {
-            setMailsSeenState([mail.id], true)
-        }
-        if (pendingTabLoadsRef.current.has(tabId)) {
-            setTabContents((prev) => ({ ...prev, [tabId]: content }))
-        }
-        pendingTabLoadsRef.current.delete(tabId)
     }
 
     const openImportedMailInTab = useCallback((mail, content) => {
@@ -5406,7 +5758,7 @@ function MailSection({
         nextTabId.current += 1
         const tabId = `tab-${nextTabId.current}`
         const mailbox = mail?.mailbox || 'Imported'
-        setTabs((prev) => [...prev, { id: tabId, kind: 'mail', mail, mailbox }])
+        setTabs((prev) => [...prev, { id: tabId, kind: 'mail', mail: { ...mail, mailbox }, mailbox }])
         setTabContents((prev) => ({ ...prev, [tabId]: content }))
         setActiveTabId(tabId)
         setSelectedMail(null)
@@ -5423,7 +5775,6 @@ function MailSection({
         if (!accountId) return undefined
         const unsubscribe = subscribeEml(async (filePath) => {
             try {
-                const { invoke } = await import('@tauri-apps/api/core')
                 const base64 = await invoke('read_eml_file', { path: filePath })
                 const binary = atob(base64)
                 const bytes = new Uint8Array(binary.length)
@@ -5455,7 +5806,7 @@ function MailSection({
     const handleOpenActionMailInTab = async () => {
         if (!canOpenActionMail) return
         const mail = actionableMails[0]
-        const existingContent = selectedMail?.id === mail?.id ? mailContent : null
+        const existingContent = sameMail(selectedMail, mail, selectedFolder) ? mailContent : null
         await openMailInTab(mail, existingContent)
         closeActionMenus()
     }
@@ -5471,6 +5822,10 @@ function MailSection({
         e.stopPropagation()
         pendingTabLoadsRef.current.delete(tabId)
         const tab = tabs.find((item) => item.id === tabId)
+        if (tab?.linkedPanel) {
+            closeComposeTab(tabId)
+            return
+        }
         if (tab?.kind === 'compose') {
             requestComposeExit({
                 target: { type: 'tab', id: tabId, source: tab.source },
@@ -5495,7 +5850,7 @@ function MailSection({
         if (ref && content?.html_body) {
             const doc = ref.contentDocument
             doc.open()
-            doc.write(sanitizeMailHtml(content.html_body))
+            doc.write(sanitizeMailHtml(content.html_body, getMailSanitizeOptions(accountId, t)))
             doc.close()
             resizeIframeToContent(ref)
             window.setTimeout(() => resizeIframeToContent(ref), 50)
@@ -5507,8 +5862,9 @@ function MailSection({
                 img.addEventListener('load', () => resizeIframeToContent(ref), { once: true })
                 img.addEventListener('error', () => resizeIframeToContent(ref), { once: true })
             })
+            return installIframeLinkInterceptor(ref, onExternalLink)
         }
-    }, [activeTabId, tabContents])
+    }, [activeTabId, tabContents, accountId, onExternalLink, t])
 
     useEffect(() => {
         const handleClickOutside = (e) => {
@@ -5578,7 +5934,7 @@ function MailSection({
 
     useEffect(() => {
         const handleKeyDown = (e) => {
-            if (e.key === 'Escape') {
+            if (e.key === 'Escape' && !e.defaultPrevented && !shortcutsBlocked && !isMailFullscreen && !composeExitPrompt) {
                 if (mailItemMenu) {
                     closeMailItemMenu()
                     return
@@ -5617,7 +5973,7 @@ function MailSection({
         }
         window.addEventListener('keydown', handleKeyDown)
         return () => window.removeEventListener('keydown', handleKeyDown)
-    }, [closeMailItemMenu, isFilterMenuOpen, isLabelMenuOpen, isMoveMenuOpen, isSelectionMenuOpen, isSortMenuOpen, mailItemMenu, selectMode, selectedMail, setMailContent, setSelectedMail])
+    }, [shortcutsBlocked, isMailFullscreen, composeExitPrompt, closeMailItemMenu, isFilterMenuOpen, isLabelMenuOpen, isMoveMenuOpen, isSelectionMenuOpen, isSortMenuOpen, mailItemMenu, selectMode, selectedMail, setMailContent, setSelectedMail])
 
     useEffect(() => {
         if (!mailItemMenu) return
@@ -5647,21 +6003,16 @@ function MailSection({
     }, [currentPage, filteredMaxPage, setCurrentPage])
 
     useEffect(() => {
-        if (!selectedMail) return
-        if (threadedEnabled) {
-            if (!selectedThread?.id) return
-            if (selectedThreadGlobalIndex < 0) return
-            if (currentPage !== selectedThreadPage) setCurrentPage(selectedThreadPage)
-            return
+        if (!selectedMessageKey) return
+        if (threadedEnabled && selectedThreadGlobalIndex >= 0) {
+            setCurrentPage(selectedThreadPage)
+        } else if (!threadedEnabled && selectedGlobalIndex >= 0) {
+            setCurrentPage(selectedPage)
         }
-        if (selectedGlobalIndex < 0) return
-        if (currentPage !== selectedPage) setCurrentPage(selectedPage)
     }, [
-        currentPage,
         selectedGlobalIndex,
-        selectedMail,
+        selectedMessageKey,
         selectedPage,
-        selectedThread?.id,
         selectedThreadGlobalIndex,
         selectedThreadPage,
         setCurrentPage,
@@ -5773,13 +6124,13 @@ function MailSection({
         setSelectMode(true)
 
         if (event.shiftKey && lastSelectedMailId && lastSelectedMailId !== mailId) {
-            const currentIndex = pagedSelectableMails.findIndex(mail => mail.id === mailId)
-            const lastIndex = pagedSelectableMails.findIndex(mail => mail.id === lastSelectedMailId)
+            const currentIndex = pagedSelectableMails.findIndex(mail => mailKey(mail, selectedFolder) === mailId)
+            const lastIndex = pagedSelectableMails.findIndex(mail => mailKey(mail, selectedFolder) === lastSelectedMailId)
 
             if (currentIndex !== -1 && lastIndex !== -1) {
                 const startIndex = Math.min(currentIndex, lastIndex)
                 const endIndex = Math.max(currentIndex, lastIndex)
-                const rangeIds = pagedSelectableMails.slice(startIndex, endIndex + 1).map(mail => mail.id)
+                const rangeIds = pagedSelectableMails.slice(startIndex, endIndex + 1).map(mail => mailKey(mail, selectedFolder))
 
                 setSelectedMailIds(prev => {
                     const next = new Set(prev)
@@ -5802,13 +6153,13 @@ function MailSection({
                 if (scope === 'unread') return mail.seen !== true
                 return true
             })
-            .map((mail) => mail.id)
+            .map((mail) => mailKey(mail, selectedFolder))
 
         setSelectedMailIds(new Set(nextSelectedIds))
         setSelectMode(nextSelectedIds.length > 0)
         setLastSelectedMailId(nextSelectedIds.length > 0 ? nextSelectedIds[nextSelectedIds.length - 1] : null)
         setIsSelectionMenuOpen(false)
-    }, [visibleMails])
+    }, [selectedFolder, visibleMails])
 
     const buildTree = useCallback((list, namespaceRoots = []) => {
         const tree = []
@@ -5908,8 +6259,90 @@ function MailSection({
     // Treat non-selectable containers (e.g. Gmail's "[Gmail]") as namespace
     // roots so their children are lifted to the top level instead of being
     // buried under an unusable parent, matching how native clients present them.
-    const folderTree = buildTree(folderMailboxes, ['Folders', ...noselectMailboxes])
+    const mailboxDisplayKey = `mailbox_display_${accountId}`
+    const [mailboxDisplay, setMailboxDisplay] = useState(null)
+    const displayPreferences = useMemo(() => {
+        if (mailboxDisplay?.key === mailboxDisplayKey) return mailboxDisplay.value
+        try {
+            return JSON.parse(localStorage.getItem(mailboxDisplayKey) || '{}') || {}
+        } catch {
+            return {}
+        }
+    }, [mailboxDisplay, mailboxDisplayKey])
+    const hiddenFolders = Array.isArray(displayPreferences.hidden) ? displayPreferences.hidden : []
+    const labelColors = displayPreferences.colors || {}
+    const updateDisplayPreferences = (patch) => {
+        const value = { ...displayPreferences, ...patch }
+        try {
+            localStorage.setItem(mailboxDisplayKey, JSON.stringify(value))
+            setMailboxDisplay({ key: mailboxDisplayKey, value })
+        } catch {
+            window.alert(t('Could not save mailbox preferences.'))
+        }
+    }
+    const folderIsInside = (path, parent) => path === parent || path.startsWith(`${parent}/`)
+    const folderTree = buildTree(
+        folderMailboxes.filter((folder) => !hiddenFolders.some((parent) => folderIsInside(folder, parent))),
+        ['Folders', ...noselectMailboxes],
+    )
     const labelTree = buildTree(labels, LABEL_NAMESPACE_ROOTS)
+    const getLabelColor = (label) => {
+        const color = labelColors[stripLabelMailboxNamespace(label).toLowerCase()]
+        return typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color) ? color : undefined
+    }
+    const renderMailboxDisplaySettings = () => (
+        <details className="db-mailbox-display">
+            <summary>{t('Folder visibility and label colors')}</summary>
+            {folderMailboxes.filter((folder) => folder.toUpperCase() !== 'INBOX' && mailboxRoles[folder] !== 'inbox').map((folder) => (
+                <label key={folder}>
+                    <input type="checkbox" checked={!hiddenFolders.includes(folder)} onChange={(event) => {
+                        const visible = event.target.checked
+                        updateDisplayPreferences({
+                            hidden: visible ? hiddenFolders.filter((path) => path !== folder) : [...hiddenFolders, folder],
+                        })
+                        if (!visible && folderIsInside(selectedFolder, folder)) {
+                            if (onSelectFolder) onSelectFolder('INBOX')
+                            else setSelectedFolder('INBOX')
+                        }
+                    }} />
+                    {folder}
+                </label>
+            ))}
+            {!!activeSnoozes.length && (
+                <div className="db-snoozed-messages">
+                    <strong>{t('Snoozed messages')}</strong>
+                    {activeSnoozes.map((entry) => (
+                        <div key={entry.key}>
+                            <span>{entry.subject || t('(no subject)')} · {new Date(entry.until).toLocaleString()}</span>
+                            <button type="button" onClick={() => saveSnoozes(activeSnoozes.filter(({ key }) => key !== entry.key))}>
+                                {t('End snooze')}
+                            </button>
+                        </div>
+                    ))}
+                </div>
+            )}
+            {labels.map((mailbox) => {
+                const label = stripLabelMailboxNamespace(mailbox)
+                const key = label.toLowerCase()
+                const color = getLabelColor(label)
+                return (
+                    <div className="db-mailbox-display__color" key={mailbox}>
+                        <label>
+                            <input type="color" value={color || '#5f72a3'} onChange={(event) => {
+                                updateDisplayPreferences({ colors: { ...labelColors, [key]: event.target.value } })
+                            }} />
+                            {label}
+                        </label>
+                        {color && <button type="button" onClick={() => {
+                            const colors = { ...labelColors }
+                            delete colors[key]
+                            updateDisplayPreferences({ colors })
+                        }}>{t('Reset')}</button>}
+                    </div>
+                )
+            })}
+        </details>
+    )
 
     const renderFolderCountBadges = (fullPath) => {
         if (!mailboxCountDisplayMode || mailboxCountDisplayMode === 'none') return null
@@ -5977,7 +6410,8 @@ function MailSection({
 
                             setDragOverTarget(null)
 
-                            const ids = parseDraggedMailIds(e.dataTransfer)
+                            const validKeys = new Set(mails.map((mail) => mailKey(mail, selectedFolder)))
+                            const ids = parseDraggedMailIds(e.dataTransfer).filter((key) => validKeys.has(key))
                             if (ids.length === 0) return
 
                             const isExactSelectionSet = selectedMailIds.size > 0
@@ -6009,6 +6443,9 @@ function MailSection({
                                 <span className="db-folder-chevron-placeholder" />
                             )}
                             <span className="db-folder-icon">{info.icon}</span>
+                            {labelKey && getLabelColor(labelKey) && (
+                                <span className="db-label-color-dot" style={{ backgroundColor: getLabelColor(labelKey) }} />
+                            )}
                             <span className="db-folder-text">{info.label}</span>
                         </div>
                         {renderFolderCountBadges(node.fullPath)}
@@ -6098,8 +6535,9 @@ function MailSection({
     const handleBlockSenderAction = async (mail, actionType) => {
         if (!mail) return
         const mailsToProcess = Array.isArray(mail) ? mail : [mail]
-        const sender = mailsToProcess[0]?.address
+        const sender = mailsToProcess[0]?.address?.trim()
         if (!sender) return
+        const belongsToSender = (item) => item?.address?.trim().toLowerCase() === sender.toLowerCase()
         
         let targetFolder = null
         if (actionType === 'Spam') targetFolder = resolveFolderDestination('Spam')
@@ -6116,7 +6554,7 @@ function MailSection({
         const action = actionType === 'Delete' ? 'delete' : 'move'
 
         try {
-            const res = await fetch(`/api/offline/${activeAccount?.account_id}/blocked-senders`, {
+            const res = await fetch(apiUrl(`/api/offline/${accountId}/blocked-senders`), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -6129,18 +6567,19 @@ function MailSection({
 
             if (!res.ok) throw new Error('Failed to block sender')
 
-            const idsToRemove = blockSenderApplyExisting 
-                ? Array.isArray(mails) ? mails.filter(m => m.address?.toLowerCase() === sender.toLowerCase()).map(m => m.id) : []
-                : mailsToProcess.map(m => m.id)
-
-            if (idsToRemove.length > 0) {
-                if (action === 'delete') {
-                    await deleteMailsOptimistic(idsToRemove)
-                } else {
-                    await moveMailsOptimistic(idsToRemove, targetFolder)
+            if (blockSenderApplyExisting) {
+                setMails((prev) => prev.filter((item) => !belongsToSender(item)))
+                if (belongsToSender(selectedMail)) {
+                    setSelectedMail(null)
+                    setMailContent(null)
                 }
+            } else {
+                const keys = mailsToProcess.filter(belongsToSender).map((item) => mailKey(item, selectedFolder))
+                if (action === 'delete') deleteMailsOptimistic(keys)
+                else moveMailsOptimistic(keys, targetFolder)
             }
-            
+            setBlockSenderApplyExisting(false)
+            setBlockSenderSelectedFolder('')
             setBlockSenderModal(null)
         } catch (error) {
             console.error('Failed to block sender:', error)
@@ -6196,6 +6635,7 @@ function MailSection({
                     || ''
                 return {
                     uid: mail.id,
+                    uidValidity: mail.uid_validity,
                     mailbox,
                     subject: content?.subject || mail.subject || '',
                     address: replyTo,
@@ -6256,29 +6696,23 @@ function MailSection({
             format: 'plain',
             htmlBody: '',
             extraHeaders: headers,
-            replyContext: { uid: mail.id, mailbox: mail?.mailbox || selectedFolder || 'INBOX' },
+            replyContext: { uid: mail.id, uidValidity: mail.uid_validity, mailbox: mail?.mailbox || selectedFolder || 'INBOX' },
         }, 'reply')
     }
 
     const composeForwardDraft = async (mailList) => {
         const forwardMails = Array.from(new Set((mailList || []).filter(Boolean)))
         if (forwardMails.length === 0) return
-        if (forwardMails.length > 1) return
         const sourceFolder = selectedFolder || 'INBOX'
-        const mail = forwardMails[0]
-        const uid = mail?.id
-        const mailbox = mail?.mailbox || sourceFolder
-        if (!uid || !mailbox) return
-        const from = mail?.name
-            ? `${mail.name} <${mail.address || ''}>`.trim()
-            : `${mail?.address || ''}`.trim()
-        const forwardTargets = [{
-            uid,
-            mailbox,
-            from,
-            subject: mail?.subject || '',
-            date: mail?.date || '',
-        }]
+        const forwardTargets = forwardMails.filter((mail) => mail.id).map((mail) => ({
+            uid: mail.id,
+            uidValidity: mail.uid_validity,
+            mailbox: mail.mailbox || sourceFolder,
+            from: mail.name ? `${mail.name} <${mail.address || ''}>`.trim() : (mail.address || '').trim(),
+            subject: mail.subject || '',
+            date: mail.date || '',
+        }))
+        if (forwardTargets.length === 0) return
         const defaultOptions = { subjectPrefix: 'Fwd:', forwardStyle: 'copy' }
         const prefs = getComposeSettings(accountId)
         const ccSelf = autoCcRecipients(prefs, accountEmail)
@@ -6304,8 +6738,21 @@ function MailSection({
     }
 
 
+    const quickReplyRef = useRef(null)
+    quickReplyRef.current = () => {
+        const target = selectedMail || mails.find((mail) => !mail.seen && (mail.mailbox || selectedFolder).toUpperCase() === 'INBOX')
+        if (target) void composeReplyDraft([target], 'reply')
+        else window.alert(t('Select a message to reply to.'))
+    }
+    useEffect(() => {
+        if (!quickReplyRequested) return
+        setQuickReplyRequested(false)
+        quickReplyRef.current?.()
+    }, [quickReplyRequested, setQuickReplyRequested])
+
+
     const handleForwardAction = async () => {
-        if (!hasAnyActionMail || hasMultipleActionMails) return
+        if (!hasAnyActionMail) return
         await composeForwardDraft(actionableMails)
     }
 
@@ -6341,13 +6788,13 @@ function MailSection({
 
     const handleMailItemMenuDelete = async () => {
         if (!mailItemMenu?.mail) return
-        await deleteMailsOptimistic([mailItemMenu.mail.id])
+        await deleteMailsOptimistic([mailKey(mailItemMenu.mail, selectedFolder)])
         closeMailItemMenu()
     }
 
     const handleMailItemMenuMove = async (destination) => {
         if (!mailItemMenu?.mail || !destination) return
-        await moveMailsOptimistic([mailItemMenu.mail.id], destination)
+        await moveMailsOptimistic([mailKey(mailItemMenu.mail, selectedFolder)], destination)
         closeMailItemMenu()
     }
 
@@ -6375,51 +6822,62 @@ function MailSection({
 
     const handleMailItemMenuReadToggle = async () => {
         if (!mailItemMenu?.mail) return
-        await setMailsSeenState([mailItemMenu.mail.id], mailItemMenu.mail.seen !== true)
+        await setMailsSeenState([mailKey(mailItemMenu.mail, selectedFolder)], mailItemMenu.mail.seen !== true, mailItemMenu.mail.uid_validity ?? 0)
         closeMailItemMenu()
     }
 
     const handleMailItemMenuLabelToggle = async (labelKey, shouldAdd) => {
         if (!mailItemMenu?.mail) return
-        await toggleLabelsOptimistic([mailItemMenu.mail.id], labelKey, shouldAdd)
+        await toggleLabelsOptimistic([mailKey(mailItemMenu.mail, selectedFolder)], labelKey, shouldAdd)
     }
 
     const handleMailItemMenuCreateLabel = async () => {
         if (!mailItemMenu?.mail) return
-        await createAndApplyLabel([mailItemMenu.mail.id])
+        await createAndApplyLabel([mailKey(mailItemMenu.mail, selectedFolder)])
     }
 
     const activeTab = tabs.find((tab) => tab.id === activeTabId) || null
     const activeTabContent = activeTab?.kind === 'mail' && activeTabId ? tabContents[activeTabId] : null
     const activeTabMail = activeTab?.kind === 'mail'
-        ? (mails.find((mail) => mail.id === activeTab.mail.id) || activeTab.mail)
+        ? (mails.find((mail) => sameMail(mail, activeTab.mail, selectedFolder)) || activeTab.mail)
         : null
-    const activeComposeTab = activeTab?.kind === 'compose' ? activeTab : null
+    const activeComposeTab = activeTab?.kind === 'compose' && !activeTab.linkedPanel ? activeTab : null
+    const linkedComposeTab = activeTab?.linkedPanel && inlineComposeSession?.draft.syncId === activeTab.draft.syncId
+        ? activeTab : null
+    const panelSyncId = inlineComposeSession?.draft.syncId
+    useEffect(() => {
+        const abandoned = tabs.filter((tab) => tab.linkedPanel && tab.draft.syncId !== panelSyncId)
+        if (!abandoned.length) return
+        const ids = new Set(abandoned.map((tab) => tab.id))
+        setTabs((current) => current.filter((tab) => !ids.has(tab.id)))
+        if (ids.has(activeTabId)) setActiveTabId(null)
+    }, [activeTabId, panelSyncId, setActiveTabId, setTabs, tabs])
     // Rich-text formatting toolbar visibility: shown for compose tabs directly,
     // and for inline compose only when the "Format" ribbon tab is selected.
-    const isComposingInline = !activeTabId && !!inlineComposeSession
+    const isComposingInline = (!activeTabId || Boolean(linkedComposeTab)) && !!inlineComposeSession
     const showComposeFormatTools = !!activeComposeTab || (isComposingInline && activeRibbonTab === 'format')
     const activeTabReadLabel = activeTabMail?.seen === true ? 'Unread' : 'Read'
     const fileActionsDisabled = !selectedMail || loadingContent || fileActionLoading !== ''
     const mailItemMenuMail = mailItemMenu?.mail
-        ? (mails.find((mail) => mail.id === mailItemMenu.mail.id) || mailItemMenu.mail)
+        ? (mails.find((mail) => sameMail(mail, mailItemMenu.mail, selectedFolder)) || mailItemMenu.mail)
         : null
     const mailItemReadLabel = mailItemMenuMail?.seen === true ? 'Mark as unread' : 'Mark as read'
 
     const getTabTitle = useCallback((tab) => {
         if (!tab) return ''
         if (tab.kind === 'compose') {
-            return getComposeTitle(tab.draft)
+            return getComposeTitle(tab.linkedPanel && inlineComposeSession ? inlineComposeSession.draft : tab.draft)
         }
         return tab.mail?.subject || '(No Subject)'
-    }, [])
+    }, [inlineComposeSession])
 
     const closeTabsForMailIds = (mailIds) => {
         const ids = new Set(mailIds)
         const affectedTabIds = tabs
-            .filter((tab) => tab.kind === 'mail' && ids.has(tab.mail.id))
+            .filter((tab) => tab.kind === 'mail' && ids.has(mailKey(tab.mail, selectedFolder)))
             .map((tab) => tab.id)
-        setTabs((prev) => prev.filter((tab) => tab.kind !== 'mail' || !ids.has(tab.mail.id)))
+        affectedTabIds.forEach((tabId) => pendingTabLoadsRef.current.delete(tabId))
+        setTabs((prev) => prev.filter((tab) => tab.kind !== 'mail' || !ids.has(mailKey(tab.mail, selectedFolder))))
         setTabContents((prev) => {
             const next = { ...prev }
             affectedTabIds.forEach((tabId) => {
@@ -6429,28 +6887,22 @@ function MailSection({
             })
             return next
         })
-        if (activeTabId && activeTab?.kind === 'mail' && ids.has(activeTab.mail.id)) {
+        if (activeTabId && activeTab?.kind === 'mail' && ids.has(mailKey(activeTab.mail, selectedFolder))) {
             setActiveTabId(null)
         }
     }
 
-    const patchOpenTabsForMail = (mailId, patch) => {
-        setTabs((prev) => prev.map((tab) => (
-            tab.kind === 'mail' && tab.mail.id === mailId ? { ...tab, mail: { ...tab.mail, ...patch } } : tab
-        )))
-    }
-
     const handleActiveTabDeleteAction = async () => {
         if (!activeTabMail) return
-        await deleteMailsOptimistic([activeTabMail.id])
-        closeTabsForMailIds([activeTabMail.id])
+        await deleteMailsOptimistic([mailKey(activeTabMail, selectedFolder)])
+        closeTabsForMailIds([mailKey(activeTabMail, selectedFolder)])
         closeActionMenus()
     }
 
     const handleActiveTabMoveAction = async (destination) => {
         if (!activeTabMail || !destination) return
-        await moveMailsOptimistic([activeTabMail.id], destination)
-        closeTabsForMailIds([activeTabMail.id])
+        await moveMailsOptimistic([mailKey(activeTabMail, selectedFolder)], destination)
+        closeTabsForMailIds([mailKey(activeTabMail, selectedFolder)])
         closeActionMenus()
     }
 
@@ -6480,18 +6932,17 @@ function MailSection({
     const handleActiveTabReadToggleAction = async () => {
         if (!activeTabMail) return
         const nextSeen = activeTabMail.seen !== true
-        await setMailsSeenState([activeTabMail.id], nextSeen)
-        patchOpenTabsForMail(activeTabMail.id, { seen: nextSeen })
+        await setMailsSeenState([mailKey(activeTabMail, selectedFolder)], nextSeen, activeTabMail.uid_validity ?? 0)
     }
 
     const handleActiveTabLabelToggleAction = async (labelKey, shouldAdd) => {
         if (!activeTabMail) return
-        await toggleLabelsOptimistic([activeTabMail.id], labelKey, shouldAdd)
+        await toggleLabelsOptimistic([mailKey(activeTabMail, selectedFolder)], labelKey, shouldAdd)
     }
 
     const handleActiveTabCreateLabelAction = async () => {
         if (!activeTabMail) return
-        await createAndApplyLabel([activeTabMail.id])
+        await createAndApplyLabel([mailKey(activeTabMail, selectedFolder)])
     }
 
     const handleCreateFolderAndMoveFromTab = async () => {
@@ -6548,6 +6999,35 @@ function MailSection({
     // without restarting the interval on every keystroke.
     const inlineComposeSessionRef = useRef(null)
     inlineComposeSessionRef.current = inlineComposeSession
+    const activeComposeTabRef = useRef(null)
+    activeComposeTabRef.current = activeComposeTab
+
+    // Frequent local recovery is independent from the optional server autosave.
+    useEffect(() => {
+        const sessionId = inlineComposeSession?.id
+        if (!sessionId || !accountId) return undefined
+        const recoveryKey = `compose_recovery_${accountId}_inline`
+        const timer = window.setInterval(() => {
+            const session = inlineComposeSessionRef.current
+            if (!session || !isComposeDraftDirty(session.draft)) return
+            try { localStorage.setItem(recoveryKey, JSON.stringify({ savedAt: Date.now(), draft: session.draft })) }
+            catch (error) { console.warn('Could not persist compose recovery copy:', error) }
+        }, 1500)
+        return () => window.clearInterval(timer)
+    }, [accountId, inlineComposeSession?.id])
+
+    useEffect(() => {
+        const tabId = activeComposeTab?.id
+        if (!tabId || !accountId) return undefined
+        const key = `compose_recovery_${accountId}_tab`
+        const timer = window.setInterval(() => {
+            const tab = activeComposeTabRef.current
+            if (!tab || !isComposeDraftDirty(tab.draft)) return
+            try { localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), draft: tab.draft })) }
+            catch (error) { console.warn('Could not persist compose recovery copy:', error) }
+        }, 1500)
+        return () => window.clearInterval(timer)
+    }, [accountId, activeComposeTab?.id])
 
     // Periodically auto-save the active inline draft when enabled in settings.
     useEffect(() => {
@@ -6557,24 +7037,28 @@ function MailSection({
 
         const sessionId = inlineComposeSession.id
         let lastSavedDraft = inlineComposeSession.baselineDraft || null
+        let saving = false
 
         const timer = window.setInterval(async () => {
             const session = inlineComposeSessionRef.current
-            if (!session || session.id !== sessionId) return
+            if (!session || session.id !== sessionId || saving) return
             const draft = session.draft
             const changedFromBaseline = session.baselineDraft
                 ? isComposeDraftModified(draft, session.baselineDraft)
                 : isComposeDraftDirty(draft)
             if (!changedFromBaseline) return
             if (lastSavedDraft && !isComposeDraftModified(draft, lastSavedDraft)) return
+            saving = true
             try {
-                const draftId = await saveComposeDraft(draft)
+                const savedIdentity = await saveComposeDraft(draft)
                 lastSavedDraft = draft
-                if (draftId && !draft.draftId) {
-                    updateInlineComposeDraft((prev) => ({ ...prev, draftId }))
+                if (savedIdentity && inlineComposeSessionRef.current?.id === sessionId) {
+                    updateInlineComposeDraft((prev) => ({ ...prev, ...savedIdentity }))
                 }
             } catch (error) {
                 console.error('Auto-save draft failed:', error)
+            } finally {
+                saving = false
             }
         }, seconds * 1000)
 
@@ -6584,7 +7068,7 @@ function MailSection({
 
     const handleInlineComposeSend = async (draft) => {
         if (!inlineComposeSession) return
-        enqueueDelayedSend({
+        return enqueueDelayedSend({
             draft: draft || inlineComposeSession.draft,
             target: { type: 'inline', id: inlineComposeSession.id, source: inlineComposeSession.source },
         })
@@ -6607,6 +7091,25 @@ function MailSection({
     // MailSection handles the mail- and compose-scoped shortcuts (it owns those
     // handlers). Navigation/search/settings shortcuts are dispatched by the
     // outer DashboardPage, which owns that state.
+    const handleManualRefresh = async () => {
+        if (!backendReachable) return
+        setIsSyncing(true)
+        setIsManualRefreshing(true)
+        try {
+            if (networkOnline) {
+                const ok = canUseRemoteMail || (await ensureImapConnected({ force: true }))
+                if (ok) {
+                    await syncMailsFromRemote(selectedFolder, currentPage, perPage)
+                }
+            }
+            await loadMailsFromCache(selectedFolder, currentPage, perPage)
+        } catch (err) {
+            console.error('Error during refresh:', err)
+        } finally {
+            setIsSyncing(false)
+            setIsManualRefreshing(false)
+        }
+    }
     const shortcutActionsRef = useRef({})
     shortcutActionsRef.current = {
         compose_new: () => { void handleNewMail() },
@@ -6619,8 +7122,8 @@ function MailSection({
         mark_spam: () => { if (hasAnyActionMail) void handleMoveAction(resolveFolderDestination('Spam')) },
         toggle_read: () => { void handleReadToggleAction() },
         add_label: () => { void handleCreateLabelAction() },
-        print: () => { window.print() },
-        refresh: () => { void syncMailsFromRemote(selectedFolder) },
+        print: handlePrintMail,
+        refresh: handleManualRefresh,
         // Cmd/Ctrl+W closes the focused mail tab; with no tab open it falls
         // through to the platform meaning of the shortcut and closes the window
         // itself — the browser-style behaviour of closing the last tab.
@@ -6655,6 +7158,7 @@ function MailSection({
 
     useEffect(() => {
         const onKeyDown = (event) => {
+            if (shortcutsBlocked || composeExitPrompt || event.defaultPrevented) return
             const actionId = matchShortcut(event, shortcutComboMap)
             if (!actionId) return
             const action = shortcutActionsRef.current[actionId]
@@ -6664,7 +7168,7 @@ function MailSection({
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-    }, [shortcutComboMap])
+    }, [shortcutComboMap, shortcutsBlocked, composeExitPrompt])
 
     const activeFolderKey = selectedFolder || 'INBOX'
     const activeFolderInfo = folderInfo(activeFolderKey)
@@ -6956,7 +7460,7 @@ function MailSection({
                                         title={openActionTitle}
                                         onClick={() => {
                                             const mail = actionableMails[0]
-                                            const content = selectedMail?.id === mail?.id ? mailContent : null
+                                            const content = sameMail(selectedMail, mail, selectedFolder) ? mailContent : null
                                             openHeadersPanel(mail, content, mail?.mailbox || selectedFolder || 'INBOX')
                                         }}
                                     >
@@ -7106,13 +7610,27 @@ function MailSection({
         </div>
     )
 
-    const centerPlaneTabNode = activeTabId ? (
+    const centerPlaneTabNode = linkedComposeTab ? (
+        <div className="mail-tab-content">
+            <ComposeMailContent
+                draft={{ ...inlineComposeSession.draft, composeSurface: 'tab' }}
+                onDraftChange={(draft) => updateInlineComposeDraft({ ...draft, composeSurface: 'inline' })}
+                onDiscard={() => closeComposeTab(linkedComposeTab.id)}
+                accountEmail={accountEmail}
+                accountId={accountId}
+                linkedEditor
+                workspaceDraft
+                showTopDiscard={false}
+            />
+        </div>
+    ) : activeTabId ? (
                 <div className="mail-tab-content">
-                    {activeTab?.kind === 'mail' && loadingTab ? (
+                    {activeTab?.kind === 'mail' && !Object.hasOwn(tabContents, activeTabId) ? (
                         <div className="db-loading" style={{ paddingTop: 60 }}><div className="db-spinner" />Loading...</div>
                     ) : activeComposeTab ? (
                         <ComposeMailContent
                             draft={activeComposeTab.draft}
+                            workspaceDraft
                             onDraftChange={(nextDraft) => updateComposeTabDraft(activeComposeTab.id, nextDraft)}
                             onSend={(draft) => enqueueDelayedSend({
                                 draft,
@@ -7125,11 +7643,14 @@ function MailSection({
                                 intent: 'discard',
                             })}
                             onOpenInWindow={() => openComposeWindow(activeComposeTab, activeComposeTab.source)}
+                            onOpenLinkedWindow={() => openComposeWindow(activeComposeTab, activeComposeTab.source, true)}
                             accountEmail={accountEmail}
+                            accountId={accountId}
                             showTopDiscard={false}
                         />
                     ) : activeTab ? (
-                        <div className="db-mail-content">
+                        <div className="db-mail-content" style={readingSettings.style}>
+                            <MailReadingControls settings={readingSettings} />
                             <div className="db-mail-content-header">
                                 <div className="db-mail-content-subject">{activeTabContent?.subject || activeTabMail?.subject || '(No Subject)'}</div>
                                 <div className="db-mail-content-actions">
@@ -7150,7 +7671,11 @@ function MailSection({
                                 <div className="db-mail-body">
                                     <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-tertiary, #888)' }}>
                                         <img src="/img/icons/offline.svg" style={{ width: 48, height: 48, opacity: 0.5, marginBottom: '1rem' }} alt="" />
-                                        <div>{remoteMailAvailable ? 'Failed to load message content.' : 'Message not downloaded for offline use.'}</div>
+                                        <div>{remoteMailAvailable ? t('Failed to load message content.') : t('Message not downloaded for offline use.')}</div>
+                                        <button type="button" className="db-advanced-search-btn db-advanced-search-btn--secondary"
+                                            onClick={() => loadMailTabContent(activeTab.id, activeTabMail, activeTab.mailbox)}>
+                                            {t('Retry loading message')}
+                                        </button>
                                     </div>
                                 </div>
                             ) : activeTabContent.html_body ? (
@@ -7158,7 +7683,7 @@ function MailSection({
                                     <iframe
                                         ref={el => { tabIframeRefs.current[activeTabId] = el }}
                                         title={`tab-${activeTabId}`}
-                                        sandbox="allow-same-origin allow-scripts"
+                                        sandbox="allow-same-origin"
                                     />
                                 </div>
                             ) : (
@@ -7174,6 +7699,8 @@ function MailSection({
                                                     <span className="db-attachments__name">{at.filename}</span>
                                                     <span className="db-attachments__meta">{at.content_type}</span>
                                                 </div>
+                                                <OfficeAttachmentPreview name={at.filename} base64={at.data_base64} href={attachmentUrl(accountId, activeTabContent.id, at.id, activeTab.mailbox, canUseRemoteMail, activeTab.mail?.uid_validity)} />
+                                                <CalendarInvitation attachment={at} href={attachmentUrl(accountId, activeTabContent.id, at.id, activeTab.mailbox, canUseRemoteMail, activeTab.mail?.uid_validity)} accountId={accountId} email={accountEmail} />
                                                 {at.data_base64 || activeTabMail?.isImported ? (
                                                     <button
                                                         type="button"
@@ -7185,7 +7712,7 @@ function MailSection({
                                                 ) : (
                                                     <a
                                                         className="db-attachments__link"
-                                                        href={attachmentUrl(accountId, activeTabContent.id, at.id, activeTab.mailbox, canUseRemoteMail)}
+                                                        href={attachmentUrl(accountId, activeTabContent.id, at.id, activeTab.mailbox, canUseRemoteMail, activeTab.mail?.uid_validity)}
                                                         download={at.filename}
                                                     >Download</a>
                                                 )}
@@ -7283,11 +7810,12 @@ function MailSection({
                                                     </div>
                                                 </li>
                                             )}
+                                            {renderMailboxDisplaySettings()}
                                             {folderTree.length > 0 && renderFolderSection(t('Folders'), folderTree)}
                                             {labelTree.length > 0 && renderFolderSection(t('Labels'), labelTree, folderTree.length > 0)}
                                         </ul>
                                     </div>
-                                ) : (
+                                ) : !keyringBlocked && (
                                     <div className="db-empty-muted">
                                         {connecting
                                             ? 'Connecting...'
@@ -7333,11 +7861,12 @@ function MailSection({
                                                 </div>
                                             </li>
                                         )}
-                                        {folderTree.length > 0 && renderFolderSection(t('Folders'), folderTree, false)}
+                                        {renderMailboxDisplaySettings()}
+                                            {folderTree.length > 0 && renderFolderSection(t('Folders'), folderTree, false)}
                                         {labelTree.length > 0 && renderFolderSection(t('Labels'), labelTree, folderTree.length > 0)}
                                     </ul>
                                 </div>
-                            ) : (
+                            ) : !keyringBlocked && (
                                 <div className="db-empty-muted">
                                     {connecting ? 'Connecting...' : canUseRemoteMail ? 'No mailboxes available.' : 'No offline mailboxes cached yet.'}
                                 </div>
@@ -7391,25 +7920,7 @@ function MailSection({
                                     <button
                                         type="button"
                                         className="db-mail-toolbar-btn"
-                                        onClick={async () => {
-                                            if (!backendReachable) return
-                                            setIsSyncing(true)
-                                            setIsManualRefreshing(true)
-                                            try {
-                                                if (networkOnline) {
-                                                    const ok = canUseRemoteMail || (await ensureImapConnected({ force: true }))
-                                                    if (ok) {
-                                                        await syncMailsFromRemote(selectedFolder, currentPage, perPage)
-                                                    }
-                                                }
-                                                await loadMailsFromCache(selectedFolder, currentPage, perPage)
-                                            } catch (err) {
-                                                console.error('Error during refresh:', err)
-                                            } finally {
-                                                setIsSyncing(false)
-                                                setIsManualRefreshing(false)
-                                            }
-                                        }}
+                                        onClick={handleManualRefresh}
                                         title={isSyncing ? 'Syncing...' : (canUseRemoteMail ? 'Refresh from server' : 'Load from cache')}
                                         disabled={isSyncing}
                                     >
@@ -7499,7 +8010,7 @@ function MailSection({
                                                     >
                                                         <span className="db-toolbar-popover__check">{activeFilter === option.key ? <img src="/img/icons/choice-choosen.svg" className="svg-icon-inline" /> : ''}</span>
                                                         <span className="db-toolbar-popover__icon">{option.icon}</span>
-                                                        <span>{option.label}</span>
+                                                        <span>{t(option.label)}</span>
                                                     </button>
                                                 ))}
                                             </div>
@@ -7672,21 +8183,28 @@ function MailSection({
                                 </div>
                                 {listMode === 'search' && (
                                     <div className="db-search-results-banner">
-                                        <div className="db-search-results-banner__text">
-                                            {t('Search results found', {
-                                                count: typeof activeSearch?.totalCount === 'number' ? activeSearch.totalCount : mails.length,
-                                            })}
+                                        <div className="db-search-results-banner__text" role="status">
+                                            {loadingMails
+                                                ? t('Searching…')
+                                                : activeSearch?.failed
+                                                    ? t('Search failed.')
+                                                    : t('Search results found', { count: activeSearch?.totalCount ?? mails.length })}
                                         </div>
+                                        {activeSearch?.criteria?.from?.trim() && (
+                                            <span className="db-search-results-banner__sender">
+                                                {t('From {{sender}}', { sender: activeSearch.criteria.from.trim() })}
+                                            </span>
+                                        )}
                                         <button
                                             type="button"
                                             className="db-search-results-banner__clear"
                                             onClick={onClearSearch}
                                         >
-                                            {t('Clear search')}
+                                            {loadingMails ? t('Cancel search') : t('Clear search')}
                                         </button>
                                     </div>
                                 )}
-                                {!hasMailSource ? (
+                                {keyringBlocked ? null : !hasMailSource ? (
                                     <div className="db-empty-state">
                                         <div className="db-empty-icon"><img src="/img/icons/inbox.svg" style={{ width: '240px', height: 'auto' }} /></div>
                                         <div className="db-empty-text">
@@ -7703,7 +8221,7 @@ function MailSection({
                                     <div className="db-empty-state">
                                         <div className="db-empty-icon">{listMode === 'search' ? <img src="/img/icons/search.svg" style={{ width: '240px', height: 'auto' }} /> : <img src="/img/icons/inbox.svg" style={{ width: '240px', height: 'auto' }} />}</div>
                                         <div className="db-empty-text">
-                                            {listMode === 'search' ? t('No results found.') : 'This folder is empty'}
+                                            {listMode === 'search' ? (activeSearch?.failed ? null : t('No results found.')) : 'This folder is empty'}
                                         </div>
                                     </div>
                                 ) : visibleMails.length === 0 ? (
@@ -7717,9 +8235,7 @@ function MailSection({
                                             {threadedEnabled ? (
                                                 pagedVisibleThreads.map((thread) => {
                                                     const mailsInThread = Array.isArray(thread?.mails) ? thread.mails : []
-                                                    const mailIds = Array.isArray(thread?.mail_ids)
-                                                        ? thread.mail_ids
-                                                        : mailsInThread.map((m) => String(m?.id ?? '')).filter(Boolean)
+                                                    const mailIds = mailsInThread.map((mail) => mailKey(mail, selectedFolder)).filter(Boolean)
 
                                                     const selectedCount = mailIds.reduce(
                                                         (acc, id) => acc + (selectedMailIds.has(id) ? 1 : 0),
@@ -7732,7 +8248,7 @@ function MailSection({
                                                     const latestMail = mailsInThread.length > 0 ? mailsInThread[mailsInThread.length - 1] : null
                                                     const isThread = mailsInThread.length > 1
                                                     const childMails = isThread ? mailsInThread.slice().reverse() : []
-                                                    const isAnchorSelected = !!(latestMail && selectedMail?.id === latestMail.id)
+                                                    const isAnchorSelected = !!(latestMail && sameMail(selectedMail, latestMail, selectedFolder))
                                                     const threadSender = latestMail?.name || latestMail?.address || thread?.latest_from || 'Unknown'
                                                     const threadTime = getShortTime(latestMail?.date || thread?.latest_date || '')
                                                     const threadSubject = latestMail?.subject || thread?.subject_display || '(No Subject)'
@@ -7750,31 +8266,7 @@ function MailSection({
                                                             else mailIds.forEach((id) => next.add(id))
                                                             return next
                                                         })
-                                                        if (latestMail?.id) setLastSelectedMailId(latestMail.id)
-                                                    }
-
-                                                    const handleThreadMarkReadToggle = async (event) => {
-                                                        event.stopPropagation()
-                                                        if (mailIds.length === 0) return
-                                                        await setMailsSeenState(mailIds, isUnread)
-                                                    }
-
-                                                    const handleThreadArchive = async (event) => {
-                                                        event.stopPropagation()
-                                                        if (mailIds.length === 0) return
-                                                        await moveMailsOptimistic(mailIds, resolveFolderDestination('Archive'))
-                                                    }
-
-                                                    const handleThreadTrash = async (event) => {
-                                                        event.stopPropagation()
-                                                        if (mailIds.length === 0) return
-                                                        await moveMailsOptimistic(mailIds, resolveFolderDestination('Trash'))
-                                                    }
-
-                                                    const handleThreadDelete = async (event) => {
-                                                        event.stopPropagation()
-                                                        if (mailIds.length === 0) return
-                                                        await deleteMailsOptimistic(mailIds)
+                                                        if (latestMail) setLastSelectedMailId(mailKey(latestMail, selectedFolder))
                                                     }
 
                                                     return (
@@ -7792,8 +8284,7 @@ function MailSection({
                                                                     }
                                                                     if (!latestMail) return
                                                                     if (isThread) {
-                                                                        setActiveThreadReaderId(thread.id)
-                                                                        await attemptSelectMailPreview(latestMail)
+                                                                        await attemptOpenMail(latestMail, thread.id)
                                                                     } else {
                                                                         setActiveThreadReaderId(null)
                                                                         await attemptOpenMail(latestMail)
@@ -7851,7 +8342,7 @@ function MailSection({
 	                                                                    {mailLabels.length > 0 && (
 	                                                                        <div className="db-mail-labels" title={mailLabels.join(', ')}>
 	                                                                            {visibleMailLabels.map((label) => (
-	                                                                                <span key={`${thread.id}-${label}`} className="db-mail-label-chip">
+	                                                                                <span key={`${thread.id}-${label}`} className="db-mail-label-chip" style={{ borderInlineStart: getLabelColor(label) ? `3px solid ${getLabelColor(label)}` : undefined }}>
 	                                                                                    {label}
 	                                                                                </span>
 	                                                                            ))}
@@ -7877,11 +8368,11 @@ function MailSection({
 	                                                                )}
 	                                                            </li>
 	                                                            {isExpanded && childMails.map((mail) => {
-	                                                                const isChecked = selectedMailIds.has(mail.id)
+	                                                                const isChecked = selectedMailIds.has(mailKey(mail, selectedFolder))
 	                                                                return (
                                                                     <li
                                                                         key={`${thread.id}-${mail.id}`}
-                                                                        className={`db-mail-item db-mail-item--thread-child ${mail.seen !== true ? 'unread' : ''} ${selectedMail?.id === mail.id ? 'selected' : ''} ${selectMode ? 'select-mode' : ''} ${isChecked ? 'checked' : ''}`}
+                                                                        className={`db-mail-item db-mail-item--thread-child ${mail.seen !== true ? 'unread' : ''} ${sameMail(selectedMail, mail, selectedFolder) ? 'selected' : ''} ${selectMode ? 'select-mode' : ''} ${isChecked ? 'checked' : ''}`}
                                                                         onClick={() => {
                                                                             if (isDraggingRef.current) return
                                                                             setActiveThreadReaderId(null)
@@ -7903,7 +8394,7 @@ function MailSection({
                                                                             <button
                                                                                 type="button"
                                                                                 className={`db-mail-avatar-toggle ${selectMode ? 'visible' : ''} ${isChecked ? 'checked' : ''}`}
-                                                                                onClick={(event) => handleMailSelectionToggle(event, mail.id)}
+                                                                                onClick={(event) => handleMailSelectionToggle(event, mailKey(mail, selectedFolder))}
                                                                                 aria-pressed={isChecked}
                                                                                 aria-label={isChecked ? 'Unselect mail' : 'Select mail'}
                                                                                 title={selectMode ? 'Select mail' : 'Enter selection mode'}
@@ -7916,7 +8407,7 @@ function MailSection({
 	                                                                                <span className="db-mail-sender">{mail.name || mail.address || 'Unknown'}</span>
 	                                                                                <span className="db-mail-time">{getShortTime(mail.date)}</span>
 	                                                                            </div>
-	                                                                            <span className="db-mail-subject">{mail.subject || '(No Subject)'}</span>
+	                                                                            <span className="db-mail-subject">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || '(No Subject)'}</span>
 	                                                                        </div>
 	                                                                        <div className="db-mail-hover-actions">
 	                                                                            <button
@@ -7936,15 +8427,15 @@ function MailSection({
                                                 })
                                             ) : (
                                                 pagedVisibleMails.map((mail) => {
-                                                    const isChecked = selectedMailIds.has(mail.id)
+                                                    const isChecked = selectedMailIds.has(mailKey(mail, selectedFolder))
                                                     const mailLabels = getMailLabels(mail)
                                                     const visibleMailLabels = mailLabels.slice(0, 2)
                                                     const remainingMailLabelCount = Math.max(0, mailLabels.length - visibleMailLabels.length)
 
                                                     return (
                                                         <li
-                                                            key={mail.id}
-                                                            className={`db-mail-item ${mail.seen !== true ? 'unread' : ''} ${selectedMail?.id === mail.id ? 'selected' : ''} ${selectMode ? 'select-mode' : ''} ${isChecked ? 'checked' : ''}`}
+                                                            key={mailKey(mail, selectedFolder)}
+                                                            className={`db-mail-item ${mail.seen !== true ? 'unread' : ''} ${sameMail(selectedMail, mail, selectedFolder) ? 'selected' : ''} ${selectMode ? 'select-mode' : ''} ${isChecked ? 'checked' : ''}`}
                                                             onClick={() => {
                                                                 if (isDraggingRef.current) return
                                                                 attemptOpenMail(mail)
@@ -7965,7 +8456,7 @@ function MailSection({
                                                                 <button
                                                                     type="button"
                                                                     className={`db-mail-avatar-toggle ${selectMode ? 'visible' : ''} ${isChecked ? 'checked' : ''}`}
-                                                                    onClick={(event) => handleMailSelectionToggle(event, mail.id)}
+                                                                    onClick={(event) => handleMailSelectionToggle(event, mailKey(mail, selectedFolder))}
                                                                     aria-pressed={isChecked}
                                                                     aria-label={isChecked ? 'Unselect mail' : 'Select mail'}
                                                                     title={selectMode ? 'Select mail' : 'Enter selection mode'}
@@ -7978,11 +8469,11 @@ function MailSection({
 	                                                                    <span className="db-mail-sender">{mail.name || mail.address || 'Unknown'}</span>
 	                                                                    <span className="db-mail-time">{getShortTime(mail.date)}</span>
 	                                                                </div>
-	                                                                <span className="db-mail-subject">{mail.subject || '(No Subject)'}</span>
+	                                                                <span className="db-mail-subject">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || '(No Subject)'}</span>
 	                                                                {mailLabels.length > 0 && (
 	                                                                    <div className="db-mail-labels" title={mailLabels.join(', ')}>
 	                                                                        {visibleMailLabels.map((label) => (
-	                                                                            <span key={`${mail.id}-${label}`} className="db-mail-label-chip">
+	                                                                            <span key={`${mail.id}-${label}`} className="db-mail-label-chip" style={{ borderInlineStart: getLabelColor(label) ? `3px solid ${getLabelColor(label)}` : undefined }}>
 	                                                                                {label}
 	                                                                            </span>
 	                                                                        ))}
@@ -8025,6 +8516,22 @@ function MailSection({
                                                     <button type="button" className="db-submenu-popover__item" onClick={handleMailItemMenuArchive}>
                                                         <img src="/img/icons/archive.svg" className="svg-icon-inline" /> Archive
                                                     </button>
+                                                    {mailItemMenuMail.address?.trim() && (
+                                                        <button
+                                                            type="button"
+                                                            className="db-submenu-popover__item"
+                                                            disabled={!backendReachable}
+                                                            onClick={() => {
+                                                                setActiveFilter('all')
+                                                                resetBulkSelection()
+                                                                closeMailItemMenu()
+                                                                onSearchBySender(mailItemMenuMail.address)
+                                                            }}
+                                                        >
+                                                            <img src="/img/icons/search.svg" alt="" className="svg-icon-inline" />
+                                                            {t('Find emails from this sender')}
+                                                        </button>
+                                                    )}
                                                     <button type="button" className="db-submenu-popover__item" onClick={handleMailItemMenuReply}>
                                                         <img src="/img/icons/reply.svg" className="svg-icon-inline" /> Reply
                                                     </button>
@@ -8069,8 +8576,34 @@ function MailSection({
                                                         <span><img src="/img/icons/label.svg" className="svg-icon-inline" /> Labels</span>
                                                         <span className="db-mail-item-menu__chevron">›</span>
                                                     </button>
+                                                    <button type="button" className="db-submenu-popover__item" onClick={() => {
+                                                        trainSpamFilter(mailItemMenuMail, 'spam')
+                                                        closeMailItemMenu()
+                                                    }}>{t('Train filter: spam')}</button>
+                                                    <button type="button" className="db-submenu-popover__item" onClick={() => {
+                                                        trainSpamFilter(mailItemMenuMail, 'clean')
+                                                        closeMailItemMenu()
+                                                    }}>{t('Train filter: not spam')}</button>
                                                     <button type="button" className="db-submenu-popover__item" onClick={handleMailItemMenuReadToggle}>
                                                         <img src="/img/icons/read.svg" className="svg-icon-inline" /> {mailItemReadLabel}
+                                                    </button>
+                                                    <button type="button" className="db-submenu-popover__item" onClick={() => {
+                                                        setSnoozeDraft({
+                                                            accountId,
+                                                            key: mailKey(mailItemMenuMail, selectedFolder),
+                                                            subject: mailItemMenuMail.subject || '',
+                                                            date: '',
+                                                        })
+                                                        closeMailItemMenu()
+                                                    }}>
+                                                        {t('Snooze message')}
+                                                    </button>
+                                                    <button type="button" className="db-submenu-popover__item" onClick={() => {
+                                                        void setMailStar(mailItemMenuMail, !mailItemMenuMail.flagged)
+                                                        closeMailItemMenu()
+                                                    }}>
+                                                        <span aria-hidden="true">{mailItemMenuMail.flagged ? '☆' : '★'}</span>
+                                                        {t(mailItemMenuMail.flagged ? 'Remove star' : 'Star message')}
                                                     </button>
                                                     <button 
                                                         type="button" 
@@ -8148,7 +8681,7 @@ function MailSection({
         <React.Fragment>
                         {!isMailFullscreen && (
                             <div className="db-right-panel">
-                                {!hasMailSource ? (
+                                {keyringBlocked ? null : !hasMailSource ? (
                                     <div className="db-empty-state" style={{ paddingTop: 100 }}>
                                         <div className="db-empty-icon"><img src="/img/logo/guvercin-notext-nobackground.svg" alt="guvercin" className="db-empty-logo-img" /></div>
                                         <div className="db-empty-text">
@@ -8162,16 +8695,21 @@ function MailSection({
                                 ) : inlineComposeSession ? (
                                     <ComposeMailContent
                                         draft={inlineComposeSession.draft}
+                                        workspaceDraft
                                         onDraftChange={updateInlineComposeDraft}
                                         onSend={handleInlineComposeSend}
                                         onDiscard={handleInlineComposeDiscard}
                                         onOpenInTab={() => openComposeInTab(inlineComposeSession, inlineComposeSession.source)}
+                                        onOpenLinkedTab={() => openLinkedComposeTab()}
                                         onOpenInWindow={() => openComposeWindow(inlineComposeSession, inlineComposeSession.source)}
+                                        onOpenLinkedWindow={() => openComposeWindow(inlineComposeSession, inlineComposeSession.source, true)}
                                         accountEmail={accountEmail}
+                                        accountId={accountId}
                                         showTopDiscard={true}
                                     />
                                 ) : importPreview ? (
-                                    <div className="db-mail-content">
+                                    <div className="db-mail-content" style={readingSettings.style}>
+                                        <MailReadingControls settings={readingSettings} />
                                         <div className="db-mail-content-header">
                                             <div className="db-mail-content-subject">
                                                 {importPreview?.content?.subject || importPreview?.mail?.subject || importPreview?.fileName || '(Imported mail)'}
@@ -8227,7 +8765,7 @@ function MailSection({
                                         <hr className="db-mail-divider" />
 	                                        {importPreview?.content?.html_body ? (
 	                                            <div className="db-mail-body-html">
-	                                                <ResizableHtmlIframe title="imported-mail-content" html={importPreview.content.html_body} onLinkClick={onExternalLink} />
+	                                                <ResizableHtmlIframe title="imported-mail-content" html={importPreview.content.html_body} onLinkClick={onExternalLink} accountId={accountId} />
 	                                            </div>
 	                                        ) : (
 	                                            <div className="db-mail-body">{importPreview?.content?.plain_body || '(No content)'}</div>
@@ -8242,6 +8780,8 @@ function MailSection({
                                                                 <span className="db-attachments__name">{at.filename}</span>
                                                                 <span className="db-attachments__meta">{at.content_type} · {formatBytes(at.size)}</span>
                                                             </div>
+                                                            <OfficeAttachmentPreview name={at.filename} base64={at.data_base64} href={undefined} />
+                                                            <CalendarInvitation attachment={at} href={undefined} accountId={accountId} email={accountEmail} />
                                                             {at.data_base64 ? (
                                                                 <button
                                                                     type="button"
@@ -8265,7 +8805,8 @@ function MailSection({
                                 ) : loadingContent ? (
                                     <div className="db-loading" style={{ paddingTop: 60 }}><div className="db-spinner" />Loading content...</div>
                                 ) : (
-                                    <div className="db-mail-content">
+                                    <div className="db-mail-content" style={readingSettings.style}>
+                                        <MailReadingControls settings={readingSettings} />
 	                                        <div className="db-mail-content-header">
 	                                            <div className="db-mail-content-subject">
 	                                                {(showThreadReader && selectedThread)
@@ -8303,7 +8844,7 @@ function MailSection({
 	                                        {showThreadReader && selectedThread ? (
 	                                            <div className="db-thread-reader" aria-label="Conversation">
 	                                                {(selectedThread.mails || []).slice().reverse().map((m) => {
-	                                                    const id = String(m?.id ?? '')
+	                                                    const id = mailKey(m, selectedFolder)
 	                                                    const isOpen = threadReaderOpenIds.has(id)
 	                                                    const isLoading = threadReaderLoadingIds.has(id)
 	                                                    const content = threadReaderContentByIdSafe?.[id] || null
@@ -8335,6 +8876,14 @@ function MailSection({
                                                             </button>
                                                             {isOpen && (
                                                                 <div className="db-thread-reader-body">
+                                                                    {content && id !== selectedMessageKey && !shortcutsBlocked && (
+                                                                        <MarkOpenThreadMessageRead
+                                                                            mail={m}
+                                                                            mailId={id}
+                                                                            delaySeconds={markAsReadDelaySeconds}
+                                                                            markSeen={setMailsSeenState}
+                                                                        />
+                                                                    )}
                                                                     {isLoading && !content ? (
                                                                         <div className="db-thread-reader-loading">Loading...</div>
                                                                     ) : !content ? (
@@ -8346,7 +8895,7 @@ function MailSection({
                                                                         </div>
                                                                     ) : content.html_body ? (
                                                                         <div className="db-mail-body-html">
-                                                                            <ResizableHtmlIframe title={`mail-content-${id}`} html={content.html_body} onLinkClick={onExternalLink} />
+                                                                            <ResizableHtmlIframe title={`mail-content-${id}`} html={content.html_body} onLinkClick={onExternalLink} accountId={accountId} />
                                                                         </div>
                                                                     ) : (
                                                                         <div className="db-mail-body">{content.plain_body || '(No content)'}</div>
@@ -8368,11 +8917,14 @@ function MailSection({
                                                     <div className="db-mail-body">
                                                         <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-tertiary, #888)' }}>
                                                             <img src="/img/icons/offline.svg" style={{ width: 48, height: 48, opacity: 0.5, marginBottom: '1rem' }} alt="" />
-                                                            <div>{remoteMailAvailable ? 'Failed to load message content.' : 'Message not downloaded for offline use.'}</div>
+                                                            <div>{remoteMailAvailable ? t('Failed to load message content.') : t('Message not downloaded for offline use.')}</div>
+                                                            <button type="button" className="db-advanced-search-btn db-advanced-search-btn--secondary" onClick={() => openMail(selectedMail)}>
+                                                                {t('Retry loading message')}
+                                                            </button>
                                                         </div>
                                                     </div>
                                                 ) : mailContent.html_body ? (
-                                                    <div className="db-mail-body-html"><iframe ref={iframeRef} title="mail-content" sandbox="allow-same-origin allow-scripts" /></div>
+                                                    <div className="db-mail-body-html"><iframe ref={iframeRef} title="mail-content" sandbox="allow-same-origin" /></div>
                                                 ) : (
                                                     <div className="db-mail-body">{mailContent.plain_body || '(No content)'}</div>
                                                 )}
@@ -8394,9 +8946,11 @@ function MailSection({
                                                                             <span className="db-attachments__name">{at.filename}</span>
                                                                             <span className="db-attachments__meta">{at.content_type} · {formatBytes(at.size)}</span>
                                                                         </div>
+                                                                        <OfficeAttachmentPreview name={at.filename} base64={at.data_base64} href={attachmentUrl(accountId, mailContent.id, at.id, selectedMail?.mailbox || selectedFolder || 'INBOX', canUseRemoteMail, selectedMail?.uid_validity)} />
+                                                                        <CalendarInvitation attachment={at} href={attachmentUrl(accountId, mailContent.id, at.id, selectedMail?.mailbox || selectedFolder || 'INBOX', canUseRemoteMail, selectedMail?.uid_validity)} accountId={accountId} email={accountEmail} />
                                                                         <a
                                                                             className="db-attachments__link"
-                                                                            href={attachmentUrl(accountId, mailContent.id, at.id, selectedMail?.mailbox || selectedFolder || 'INBOX', canUseRemoteMail)}
+                                                                            href={attachmentUrl(accountId, mailContent.id, at.id, selectedMail?.mailbox || selectedFolder || 'INBOX', canUseRemoteMail, selectedMail?.uid_validity)}
                                                                             download={at.filename}
                                                                         >
                                                                             Download
@@ -8419,7 +8973,9 @@ function MailSection({
     const finalCenterPlane = (
         <React.Fragment>
             {backdropNode}
-            {activeTabId ? centerPlaneTabNode : centerPlanePanelNode}
+            {linkedComposeTab ? (
+                <div className="db-linked-compose">{centerPlanePanelNode}{centerPlaneTabNode}</div>
+            ) : activeTabId ? centerPlaneTabNode : centerPlanePanelNode}
         </React.Fragment>
     );
 
@@ -8440,6 +8996,24 @@ function MailSection({
                     />
                 </LayoutFrame>
             </LayoutFrame>
+            {snoozeDraft && snoozeDraft.accountId === accountId && (
+                <dialog ref={snoozeDialog} className="db-compose-exit-panel" aria-label={t('Snooze message')}
+                    onCancel={(event) => { event.preventDefault(); setSnoozeDraft(null) }}>
+                    <form onSubmit={saveSnooze}>
+                        <div className="db-compose-exit-panel__body">
+                            <label>
+                                {t('Snooze until')}{' '}
+                                <input type="datetime-local" required value={snoozeDraft.date}
+                                    onChange={(event) => setSnoozeDraft({ ...snoozeDraft, date: event.target.value })} />
+                            </label>
+                        </div>
+                        <div className="db-compose-exit-panel__actions">
+                            <button type="submit" className="db-advanced-search-btn">{t('Snooze message')}</button>
+                            <button type="button" className="db-advanced-search-btn" onClick={() => setSnoozeDraft(null)}>{t('Cancel')}</button>
+                        </div>
+                    </form>
+                </dialog>
+            )}
             {composeExitPrompt && (
                 <div className="db-advanced-search-modal" onMouseDown={() => handleComposeExitAction('cancel')}>
                     <div
@@ -8576,7 +9150,7 @@ function MailSection({
     )
 }
 
-export function MailDynamicLayout({ layoutMode, layoutData, mailboxesBar, maillistBar, tabsBar, toolsBar, centerPlane, hideCenterPlane = false }) {
+export function MailDynamicLayout({ layoutData, mailboxesBar, maillistBar, tabsBar, toolsBar, centerPlane, hideCenterPlane = false }) {
     const bars = {
         mailboxes: mailboxesBar,
         maillist: maillistBar,

@@ -35,9 +35,3 @@
     display: none;
   }
 }
-
-@media (max-width: 720px) {
-  .demo-badge {
-    display: none;
-  }
-}
