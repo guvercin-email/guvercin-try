@@ -65,7 +65,7 @@ jobs:
         run: |
           printf 'User-agent: *\nDisallow: /\n' > desktop/frontend/dist-demo/robots.txt
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: desktop/frontend/dist-demo
 
