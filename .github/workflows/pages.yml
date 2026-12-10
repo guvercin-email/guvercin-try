@@ -62,7 +62,8 @@ jobs:
       # The demo is sample data with no backend. Keeping it out of search
       # results stops it competing with guvercin.email for the name.
       - name: Keep crawlers out
-        run: printf 'User-agent: *\nDisallow: /\n' > desktop/frontend/dist-demo/robots.txt
+        run: |
+          printf 'User-agent: *\nDisallow: /\n' > desktop/frontend/dist-demo/robots.txt
 
       - uses: actions/upload-pages-artifact@v3
         with:
