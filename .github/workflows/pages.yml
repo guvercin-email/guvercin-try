@@ -1,10 +1,21 @@
 name: pages
 
-# Builds the Vite app and publishes dist/ to GitHub Pages at try.guvercin.email.
+# Builds the browser demo from guvercin-desktop and publishes it to GitHub Pages
+# at try.guvercin.email. The demo is the desktop frontend built with
+# `vite --mode demo` (see the "browser demo" section of that repository's
+# README); this repository only holds the deployment.
 on:
   push:
     branches: [main]
+  # Picks up changes merged into guvercin-desktop since the last deploy.
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "guvercin-desktop branch, tag or commit to build"
+        required: false
+        default: main
 
 # Required by actions/deploy-pages: id-token proves the artifact came from this
 # run, pages grants the deployment itself.
@@ -13,8 +24,7 @@ permissions:
   pages: write
   id-token: write
 
-# A queued deploy should wait for the running one rather than race it, so
-# cancel-in-progress stays off here — unlike ci, where the newest push wins.
+# A queued deploy should wait for the running one rather than race it.
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -24,35 +34,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          repository: guvercin-email/guvercin-desktop
+          ref: ${{ inputs.ref || 'main' }}
+          path: desktop
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - run: npm run build
+          cache-dependency-path: desktop/frontend/package-lock.json
+      - name: Build the demo
+        working-directory: desktop/frontend
+        run: |
+          npm ci
+          npm run build:demo
 
       # The app routes with BrowserRouter, so /settings is a real path that only
-      # exists client-side. GitHub Pages has no rewrite rules; what it does have
-      # is 404.html, which it serves for any path it cannot find. Copying the
-      # entry point there lets the router take over and draw the right screen.
-      # The response is still a 404 status — fine for a demo nobody should be
-      # indexing, and robots.txt keeps crawlers out of it anyway.
+      # exists client-side. GitHub Pages serves 404.html for any path it cannot
+      # find; copying the entry point there lets the router draw the right screen.
       - name: Add the SPA fallback
-        run: cp dist/index.html dist/404.html
+        run: cp desktop/frontend/dist-demo/index.html desktop/frontend/dist-demo/404.html
 
       # Pages serves the custom domain only if the deployment carries a CNAME.
       - name: Add the custom domain
-        run: echo 'try.guvercin.email' > dist/CNAME
+        run: echo 'try.guvercin.email' > desktop/frontend/dist-demo/CNAME
 
-      # The try build is a mock — no real mail, no backend. Keeping it out of
-      # search results stops it competing with guvercin.email for the name.
+      # The demo is sample data with no backend. Keeping it out of search
+      # results stops it competing with guvercin.email for the name.
       - name: Keep crawlers out
-        run: |
-          printf 'User-agent: *\nDisallow: /\n' > dist/robots.txt
+        run: printf 'User-agent: *\nDisallow: /\n' > desktop/frontend/dist-demo/robots.txt
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: dist
+          path: desktop/frontend/dist-demo
 
   deploy:
     needs: build
