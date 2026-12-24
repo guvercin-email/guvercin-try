@@ -1,0 +1,292 @@
+diff --git a/frontend/src/demo/DemoBadge.css b/frontend/src/demo/DemoBadge.css
+index 1ad8a72..654e012 100644
+--- a/frontend/src/demo/DemoBadge.css
++++ b/frontend/src/demo/DemoBadge.css
+@@ -37,0 +38,102 @@
++
++html[data-guvercin-demo], html[data-guvercin-demo] body, html[data-guvercin-demo] #root {
++  min-width: 0;
++}
++
++.demo-visually-hidden {
++  position: absolute;
++  width: 1px;
++  height: 1px;
++  overflow: hidden;
++  clip-path: inset(50%);
++  white-space: nowrap;
++}
++
++html[data-guvercin-demo] .dashboard-page { min-width: 0; height: 100dvh; }
++html[data-guvercin-demo] .db-mail-item:focus-within .db-mail-hover-actions {
++  opacity: 1;
++  width: 34px;
++  margin-inline-start: 8px;
++  pointer-events: auto;
++}
++
++@media (max-width: 900px) {
++  html[data-guvercin-demo] .db-navbar {
++    height: auto;
++    flex-wrap: wrap;
++    gap: 4px 8px;
++    padding: 4px 8px;
++  }
++  html[data-guvercin-demo] .db-navbar > .db-search {
++    order: 1;
++    flex: 1 0 100%;
++    min-width: 0;
++    max-width: none;
++  }
++  html[data-guvercin-demo] .db-search input { min-width: 0; }
++  html[data-guvercin-demo] .db-navbar-right,
++  html[data-guvercin-demo] .db-navbar-right__top { gap: 6px; }
++  html[data-guvercin-demo] .db-clock { display: none; }
++  html[data-guvercin-demo] .db-mail-hover-actions {
++    opacity: 1;
++    width: 34px;
++    margin-inline-start: 8px;
++    pointer-events: auto;
++  }
++  html[data-guvercin-demo] .db-mail-hover-action-btn {
++    min-width: 28px;
++    min-height: 28px;
++  }
++  .db-demo-mail, .db-demo-pane {
++    display: flex;
++    flex: 1;
++    flex-direction: column;
++    min-width: 0;
++    min-height: 0;
++  }
++  .db-demo-pane { overflow: auto; }
++  .db-demo-pane > .db-folder-panel { flex: 1; min-width: 0; }
++  .db-demo-pane > .db-center-panel { min-width: 0; }
++  .db-demo-pane .smart-tabs { flex-wrap: wrap; }
++  .db-demo-pane .db-mail-toolbar {
++    height: auto;
++    min-height: 46px;
++    flex-wrap: wrap;
++    padding-block: 4px;
++  }
++  .db-demo-pane [hidden] { display: none; }
++  .db-demo-pane .db-mail-content-header,
++  .db-demo-pane .db-mail-content-actions { flex-wrap: wrap; }
++  .db-demo-pane .db-mail-content-actions { flex-shrink: 1; min-width: 0; }
++  .db-demo-pane .db-mail-content {
++    padding: 12px;
++    min-width: 0;
++    overflow-wrap: anywhere;
++  }
++  .db-demo-pane-actions {
++    display: flex;
++    flex: none;
++    flex-wrap: wrap;
++    gap: 8px;
++    padding: 6px 8px;
++  }
++  .db-demo-pane-actions button {
++    min-height: 32px;
++    padding: 4px 10px;
++    border: 1px solid currentColor;
++    border-radius: 6px;
++    color: var(--c-text-1);
++    background: var(--c-surface-2);
++  }
++  .db-demo-text-button {
++    min-width: 0;
++    max-width: 100%;
++    border: 0;
++    padding: 2px;
++    background: transparent;
++    color: inherit;
++    font: inherit;
++    text-align: start;
++    cursor: pointer;
++  }
++}
+diff --git a/frontend/src/pages/DashboardPage.jsx b/frontend/src/pages/DashboardPage.jsx
+index d3ffb54..78e627e 100644
+--- a/frontend/src/pages/DashboardPage.jsx
++++ b/frontend/src/pages/DashboardPage.jsx
+@@ -56,0 +57,3 @@ const SettingsPage = lazy(() => import('./SettingsPage.jsx'))
++const isDemo = import.meta.env.MODE === 'demo'
++const compactDemoQuery = '(max-width: 900px)'
++
+@@ -58,0 +62,11 @@ const DashboardPage = () => {
++    const [compactDemo, setCompactDemo] = useState(
++        () => isDemo && window.matchMedia(compactDemoQuery).matches,
++    )
++    useEffect(() => {
++        if (!isDemo) return
++        const query = window.matchMedia(compactDemoQuery)
++        const update = () => setCompactDemo(query.matches)
++        query.addEventListener('change', update)
++        update()
++        return () => query.removeEventListener('change', update)
++    }, [])
+@@ -648,2 +662,2 @@ const DashboardPage = () => {
+-    const mainBarRegion = layoutRegions.main || 'top'
+-    const appsBarRegion = layoutRegions.apps || 'left'
++    const mainBarRegion = compactDemo ? 'top' : (layoutRegions.main || 'top')
++    const appsBarRegion = compactDemo ? 'top' : (layoutRegions.apps || 'left')
+@@ -2693,0 +2708 @@ const DashboardPage = () => {
++                                compactDemo={compactDemo}
+@@ -2816,0 +2832 @@ const DashboardPage = () => {
++    const DashboardShell = isDemo ? 'main' : 'div'
+@@ -2818 +2834,2 @@ const DashboardPage = () => {
+-        <div className="dashboard-page">
++        <DashboardShell className="dashboard-page">
++            {isDemo && <h1 className="demo-visually-hidden">guvercin</h1>}
+@@ -3203 +3220 @@ const DashboardPage = () => {
+-        </div>
++        </DashboardShell>
+diff --git a/frontend/src/pages/dashboard/MailSection.jsx b/frontend/src/pages/dashboard/MailSection.jsx
+index d0cbe6c..7ff4c26 100644
+--- a/frontend/src/pages/dashboard/MailSection.jsx
++++ b/frontend/src/pages/dashboard/MailSection.jsx
+@@ -63,0 +64 @@ export function MailSection({
++    compactDemo = false,
+@@ -114,0 +116,19 @@ export function MailSection({
++    const [compactPane, setCompactPane] = useState('list')
++    const compactPaneTitle = useRef(null)
++    const pendingPaneFocus = useRef(false)
++    const showCompactPane = useCallback((pane) => {
++        pendingPaneFocus.current = true
++        setCompactPane(pane)
++    }, [])
++    useLayoutEffect(() => {
++        if (compactDemo && pendingPaneFocus.current) {
++            compactPaneTitle.current?.focus()
++            pendingPaneFocus.current = false
++        }
++    }, [compactDemo, compactPane])
++    useEffect(() => {
++        if (compactDemo && activeSearch) setCompactPane('list')
++    }, [compactDemo, activeSearch])
++    useEffect(() => {
++        if (compactDemo && (inlineComposeSession || activeTabId)) setCompactPane('reader')
++    }, [compactDemo, inlineComposeSession, activeTabId])
+@@ -207 +227 @@ export function MailSection({
+-    const displayCols = isMailFullscreen ? layoutCols : 1
++    const displayCols = !compactDemo && isMailFullscreen ? layoutCols : 1
+@@ -265,2 +285,2 @@ export function MailSection({
+-    const mainBarRegion = layoutRegions.main || 'top'
+-    const appsBarRegion = layoutRegions.apps || 'left'
++    const mainBarRegion = compactDemo ? 'top' : (layoutRegions.main || 'top')
++    const appsBarRegion = compactDemo ? 'top' : (layoutRegions.apps || 'left')
+@@ -1063,0 +1084 @@ export function MailSection({
++        if (compactDemo) showCompactPane('reader')
+@@ -1065 +1086 @@ export function MailSection({
+-    }, [hydrateComposeDraftFromSavedMail, loadMailContentForDraft, mailboxRoles, openInlineCompose, openMail, selectedFolder, t])
++    }, [compactDemo, hydrateComposeDraftFromSavedMail, loadMailContentForDraft, mailboxRoles, openInlineCompose, openMail, selectedFolder, showCompactPane, t])
+@@ -2472,0 +2494 @@ export function MailSection({
++        if (compactDemo) return
+@@ -2508 +2530 @@ export function MailSection({
+-    }, [folderWidth, listWidth])
++    }, [compactDemo, folderWidth, listWidth])
+@@ -2870 +2892,5 @@ export function MailSection({
+-                        onClick={() => (onSelectFolder ? onSelectFolder(node.fullPath) : setSelectedFolder(node.fullPath))}
++                        onClick={() => {
++                            if (onSelectFolder) onSelectFolder(node.fullPath)
++                            else setSelectedFolder(node.fullPath)
++                            if (compactDemo) showCompactPane('list')
++                        }}
+@@ -2928 +2954 @@ export function MailSection({
+-                            <span className="db-folder-icon">{info.icon}</span>
++                            <span className="db-folder-icon" aria-hidden="true">{info.icon}</span>
+@@ -2932 +2958,5 @@ export function MailSection({
+-                            <span className="db-folder-text">{info.builtin ? t(info.label, { context: 'folder' }) : info.label}</span>
++                            {compactDemo ? (
++                                <button type="button" className="db-folder-text db-demo-text-button">{info.builtin ? t(info.label, { context: 'folder' }) : info.label}</button>
++                            ) : (
++                                <span className="db-folder-text">{info.builtin ? t(info.label, { context: 'folder' }) : info.label}</span>
++                            )}
+@@ -3921 +3951 @@ export function MailSection({
+-                    {activeFolderInfo.icon} {activeFolderInfo.builtin ? t(activeFolderInfo.label, { context: 'folder' }) : activeFolderInfo.label}
++                    <span aria-hidden="true">{activeFolderInfo.icon}</span> {activeFolderInfo.builtin ? t(activeFolderInfo.label, { context: 'folder' }) : activeFolderInfo.label}
+@@ -4530 +4560 @@ export function MailSection({
+-                    {!foldersHidden && (
++                    {(compactDemo || !foldersHidden) && (
+@@ -4532 +4562 @@ export function MailSection({
+-                            {isMailboxesRight && layoutMode !== 'narrow' && (
++                            {!compactDemo && isMailboxesRight && layoutMode !== 'narrow' && (
+@@ -4539 +4569 @@ export function MailSection({
+-                            <div className={`db-folder-panel${isMailboxesRight ? ' db-folder-panel--right' : ''}`} style={{ width: folderWidth }}>
++                            <div className={`db-folder-panel${isMailboxesRight ? ' db-folder-panel--right' : ''}`} style={{ width: compactDemo ? '100%' : folderWidth }}>
+@@ -4544,0 +4575 @@ export function MailSection({
++                                        hidden={compactDemo}
+@@ -4589 +4620 @@ export function MailSection({
+-                            {!isMailboxesRight && layoutMode !== 'narrow' && (
++                            {!compactDemo && !isMailboxesRight && layoutMode !== 'narrow' && (
+@@ -4600 +4631 @@ export function MailSection({
+-                    {foldersHidden && overlayPanel === 'folders' && (
++                    {!compactDemo && foldersHidden && overlayPanel === 'folders' && (
+@@ -4646 +4677 @@ export function MailSection({
+-                        {(!mailsHidden || (layoutMode === 'narrow' && overlayPanel === 'mails')) && (
++                        {(compactDemo || !mailsHidden || (layoutMode === 'narrow' && overlayPanel === 'mails')) && (
+@@ -4648 +4679 @@ export function MailSection({
+-                                {isMaillistRight && !isMailFullscreen && !mailsHidden && layoutMode !== 'narrow' && (
++                                {!compactDemo && isMaillistRight && !isMailFullscreen && !mailsHidden && layoutMode !== 'narrow' && (
+@@ -4656 +4687 @@ export function MailSection({
+-                                    className={`db-center-panel${layoutMode === 'narrow' && mailsHidden && overlayPanel === 'mails' ? ' db-center-panel--overlay' : ''}${isMaillistRight ? ' db-center-panel--right' : ''}`}
++                                    className={`db-center-panel${!compactDemo && layoutMode === 'narrow' && mailsHidden && overlayPanel === 'mails' ? ' db-center-panel--overlay' : ''}${isMaillistRight ? ' db-center-panel--right' : ''}`}
+@@ -4658 +4689 @@ export function MailSection({
+-                                        isMailFullscreen
++                                        compactDemo || isMailFullscreen
+@@ -4672,0 +4704 @@ export function MailSection({
++                                            hidden={compactDemo}
+@@ -4919,0 +4952 @@ export function MailSection({
++                                        hidden={compactDemo}
+@@ -4925 +4958 @@ export function MailSection({
+-                                    {isMailFullscreen && (
++                                    {!compactDemo && isMailFullscreen && (
+@@ -5130 +5163 @@ export function MailSection({
+-	                                                                    <span className="db-mail-subject">{threadSubject}</span>
++	                                                                    {compactDemo ? (<button type="button" className="db-mail-subject db-demo-text-button">{threadSubject}</button>) : (<span className="db-mail-subject">{threadSubject}</span>)}
+@@ -5199 +5232 @@ export function MailSection({
+-	                                                                            <span className="db-mail-subject">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || t('(No Subject)')}</span>
++	                                                                            {compactDemo ? (<button type="button" className="db-mail-subject db-demo-text-button">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || t('(No Subject)')}</button>) : (<span className="db-mail-subject">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || t('(No Subject)')}</span>)}
+@@ -5266 +5299 @@ export function MailSection({
+-	                                                                <span className="db-mail-subject">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || t('(No Subject)')}</span>
++	                                                                {compactDemo ? (<button type="button" className="db-mail-subject db-demo-text-button">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || t('(No Subject)')}</button>) : (<span className="db-mail-subject">{mail.flagged && <span title={t('Starred')}>★ </span>}{mail.subject || t('(No Subject)')}</span>)}
+@@ -5466 +5499 @@ export function MailSection({
+-                                {!isMaillistRight && !isMailFullscreen && !mailsHidden && (
++                                {!compactDemo && !isMaillistRight && !isMailFullscreen && !mailsHidden && (
+@@ -5480 +5513 @@ export function MailSection({
+-                        {!isMailFullscreen && (
++                        {(!isMailFullscreen || compactDemo) && (
+@@ -5581,0 +5615 @@ export function MailSection({
++                                                            if (compactDemo) showCompactPane('list')
+@@ -5853 +5887,21 @@ export function MailSection({
+-                    <MailDynamicLayout
++                    {compactDemo ? (
++                        <div className="db-demo-mail">
++                            <div className="db-demo-pane-actions">
++                                {compactPane !== 'folders' && !activeTabId && <button type="button" onClick={() => showCompactPane('folders')}>{t('Mailboxes')}</button>}
++                                {compactPane !== 'list' && <button type="button" onClick={() => {
++                                    if (activeTabId) setActiveTabId(null)
++                                    showCompactPane('list')
++                                }}>{t('Mail list')}</button>}
++                                {compactPane === 'list' && <button type="button" onClick={() => { void handleNewMail(); showCompactPane('reader') }}>{t('New Mail')}</button>}
++                                {compactPane === 'reader' && selectedMail && !inlineComposeSession && <button type="button" onClick={handleReplyAction}>{t('Reply')}</button>}
++                            </div>
++                            {!!tabs.length && tabsBarNode}
++                            <h2 className="demo-visually-hidden" tabIndex={-1} ref={compactPaneTitle}>
++                                {t(compactPane === 'folders' ? 'Mailboxes' : compactPane === 'list' ? 'Mail list' : 'Mail')}
++                            </h2>
++                            <div className="db-demo-pane" data-pane={compactPane}>
++                                {compactPane === 'folders' ? mailboxesBarNode
++                                    : compactPane === 'list' ? maillistBarNode : finalCenterPlane}
++                            </div>
++                        </div>
++                    ) : <MailDynamicLayout
+@@ -5862 +5916 @@ export function MailSection({
+-                    />
++                    />}
+diff --git a/frontend/vite.config.js b/frontend/vite.config.js
+index 17d6184..5591ff3 100644
+--- a/frontend/vite.config.js
++++ b/frontend/vite.config.js
+@@ -43,0 +44 @@ const demoHtml = {
++      .replace('<html lang="en">', '<html lang="en" data-guvercin-demo>')

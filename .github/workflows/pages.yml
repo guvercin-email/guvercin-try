@@ -7,22 +7,15 @@ name: pages
 on:
   push:
     branches: [main]
-  # Picks up changes merged into guvercin-desktop since the last deploy.
+  # Picks up newly published stable desktop releases.
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       ref:
-        description: "guvercin-desktop branch, tag or commit to build"
+        description: "Optional guvercin-desktop ref for a preview artifact"
         required: false
-        default: main
-
-# Required by actions/deploy-pages: id-token proves the artifact came from this
-# run, pages grants the deployment itself.
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+        default: ''
 
 # A queued deploy should wait for the running one rather than race it.
 concurrency:
@@ -31,13 +24,38 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
+          path: try
+          persist-credentials: false
+      - name: Resolve desktop source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_REF: ${{ inputs.ref }}
+        run: |
+          if [[ -n "$PREVIEW_REF" ]]; then
+            git check-ref-format "refs/preview/$PREVIEW_REF"
+            printf 'ref=%s\n' "$PREVIEW_REF" >> "$GITHUB_OUTPUT"
+          else
+            tag=$(gh api repos/guvercin-email/guvercin-desktop/releases/latest --jq .tag_name)
+            git check-ref-format "refs/tags/$tag"
+            commit=$(gh api "repos/guvercin-email/guvercin-desktop/commits/refs/tags/$tag" --jq .sha)
+            [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+            printf 'ref=%s\ncommit=%s\n' "$commit" "$commit" >> "$GITHUB_OUTPUT"
+            printf 'Desktop release %s at %s\n' "$tag" "$commit" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@v7
+        with:
           repository: guvercin-email/guvercin-desktop
-          ref: ${{ inputs.ref || 'main' }}
+          ref: ${{ steps.source.outputs.ref }}
           path: desktop
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -45,25 +63,43 @@ jobs:
           cache-dependency-path: desktop/frontend/package-lock.json
       - name: Build the demo
         working-directory: desktop/frontend
+        env:
+          RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
         run: |
+          commit=$(git rev-parse HEAD)
+          if [[ -n "$RELEASE_COMMIT" ]]; then
+            test "$commit" = "$RELEASE_COMMIT"
+          fi
+          if [[ "$commit" == f0c8e1c6e68340b1629ebeb750776b4c9cf8fa03 ]]; then
+            git -C .. apply --unidiff-zero --whitespace=error "$GITHUB_WORKSPACE/try/patches/v0.8.0-demo-mobile.patch"
+          fi
           npm ci
           npm run build:demo
 
-      # The app routes with BrowserRouter, so /settings is a real path that only
-      # exists client-side. GitHub Pages serves 404.html for any path it cannot
-      # find; copying the entry point there lets the router draw the right screen.
-      - name: Add the SPA fallback
-        run: cp desktop/frontend/dist-demo/index.html desktop/frontend/dist-demo/404.html
-
-      # Pages serves the custom domain only if the deployment carries a CNAME.
-      - name: Add the custom domain
-        run: echo 'try.guvercin.email' > desktop/frontend/dist-demo/CNAME
-
-      # The demo is sample data with no backend. Keeping it out of search
-      # results stops it competing with guvercin.email for the name.
-      - name: Keep crawlers out
+      # BrowserRouter needs a Pages entry point for each supported deep link.
+      # Crawlers must be able to fetch those pages and read their noindex tag.
+      - name: Stage browser routes and crawler policy
+        working-directory: desktop/frontend/dist-demo
         run: |
-          printf 'User-agent: *\nDisallow: /\n' > desktop/frontend/dist-demo/robots.txt
+          grep -q 'name="robots" content="noindex"' index.html
+          test ! -e 404.html
+          for route in account-select login theme offline-setup not_auth dashboard settings account-settings; do
+            mkdir -p "$route"
+            cp index.html "$route/index.html"
+          done
+          printf 'try.guvercin.email\n' > CNAME
+          printf 'User-agent: *\nAllow: /\n' > robots.txt
+
+      - name: Check routes and responsive layout
+        if: ${{ !inputs.ref }}
+        working-directory: desktop/frontend
+        run: |
+          npx playwright install --with-deps chromium
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory dist-demo > "$RUNNER_TEMP/demo-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --fail --silent --show-error --retry 5 --retry-connrefused http://127.0.0.1:4173/ > /dev/null
+          node --input-type=module < "$GITHUB_WORKSPACE/try/scripts/smoke-demo.mjs"
 
       - uses: actions/upload-pages-artifact@v5
         with:
@@ -71,6 +107,10 @@ jobs:
 
   deploy:
     needs: build
+    if: ${{ !inputs.ref }}
+    permissions:
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -78,3 +118,16 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+      - name: Check public route status and crawler policy
+        run: |
+          for route in / /dashboard /settings; do
+            status=$(curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+              --output "$RUNNER_TEMP/demo-route.html" --write-out '%{http_code}' "https://try.guvercin.email$route")
+            test "$status" = 200
+            grep -q 'name="robots" content="noindex"' "$RUNNER_TEMP/demo-route.html"
+          done
+          curl --fail --silent --show-error --location https://try.guvercin.email/robots.txt > "$RUNNER_TEMP/demo-robots.txt"
+          printf 'User-agent: *\nAllow: /\n' | cmp - "$RUNNER_TEMP/demo-robots.txt"
+          status=$(curl --silent --show-error --location --output /dev/null --write-out '%{http_code}' \
+            https://try.guvercin.email/assets/missing-demo.js)
+          test "$status" = 404

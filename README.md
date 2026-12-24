@@ -25,8 +25,15 @@ Then open http://127.0.0.1:5174.
 
 ## Deploying
 
-[`.github/workflows/pages.yml`](.github/workflows/pages.yml) checks out
-guvercin-desktop, runs `npm run build:demo` and publishes the result to GitHub
-Pages. It runs on every push here, once a day to pick up changes merged into
-guvercin-desktop, and on demand from the Actions tab, where a branch, tag or
-commit of guvercin-desktop can be chosen.
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml) resolves the latest
+published stable guvercin-desktop release to its commit, builds the demo, and
+publishes it to GitHub Pages. It runs on pushes to Try's `main`, daily, and on
+demand from the Actions tab. Leave `ref` blank to deploy. To build a preview
+artifact, supply a desktop branch, tag, or commit as `ref`.
+
+The workflow applies a demo-only mobile layout patch to the `v0.8.0` release
+commit. Later releases need to include the responsive layout upstream to pass
+the viewport checks. The workflow checks direct navigation and reloads before
+uploading the Pages artifact. Known routes have their own entry points, so
+unknown routes and missing assets return HTTP 404. Crawlers can fetch the demo
+pages and read their `noindex` directive.
