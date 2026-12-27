@@ -72,6 +72,8 @@ jobs:
           fi
           if [[ "$commit" == f0c8e1c6e68340b1629ebeb750776b4c9cf8fa03 ]]; then
             git -C .. apply --unidiff-zero --whitespace=error "$GITHUB_WORKSPACE/try/patches/v0.8.0-demo-mobile.patch"
+          else
+            cat "$GITHUB_WORKSPACE/try/patches/demo-responsive.css" >> src/demo/DemoBadge.css
           fi
           npm ci
           npm run build:demo

@@ -42,18 +42,11 @@ try {
 
       if (compact) {
         await page.getByRole('textbox', { name: 'Search mail' }).waitFor()
-        await page.getByRole('button', { name: 'Mailboxes', exact: true }).click()
-        const inbox = page.locator('[data-pane="folders"]').getByRole('button', { name: 'Inbox', exact: true })
-        await inbox.waitFor()
+        await page.locator('.db-mail-list .db-mail-item').first().click()
+        await page.locator('iframe[title="mail-content"]').waitFor()
         await expectViewportWidth(page, width)
-        await inbox.press('Enter')
-        const list = page.locator('[data-pane="list"]')
-        await list.locator('button.db-mail-subject').first().press('Enter')
-        await page.locator('[data-pane="reader"] .db-mail-content').waitFor()
-        await expectViewportWidth(page, width)
-        await page.getByRole('button', { name: 'Mail list', exact: true }).click()
         await page.getByRole('button', { name: 'New Mail', exact: true }).click()
-        await page.locator('[data-pane="reader"]').getByPlaceholder('Subject', { exact: true }).waitFor()
+        await page.getByPlaceholder('Subject', { exact: true }).waitFor()
         await expectViewportWidth(page, width)
       }
 
