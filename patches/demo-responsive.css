@@ -1,27 +1,28 @@
 /* Responsive mobile & tablet overrides for the public browser demo (try.guvercin.email). */
-html[data-guvercin-demo],
-html[data-guvercin-demo] body,
-html[data-guvercin-demo] #root,
-html[data-guvercin-demo] .dashboard-page,
-html[data-guvercin-demo] .db-content-area,
-html[data-guvercin-demo] .db-mail-workspace,
-html[data-guvercin-demo] .db-center-panel,
-html[data-guvercin-demo] .db-right-panel {
-  min-width: 0;
+html,
+body,
+#root,
+.dashboard-page,
+.db-content-area,
+.db-mail-workspace,
+.db-center-panel,
+.db-right-panel {
+  min-width: 0 !important;
   max-width: 100%;
 }
 
-html[data-guvercin-demo] body {
+html,
+body {
   overflow-x: hidden;
 }
 
 @media (max-width: 900px) {
-  html[data-guvercin-demo] .dashboard-page {
+  .dashboard-page {
     height: 100dvh;
     overflow-x: hidden;
   }
 
-  html[data-guvercin-demo] .db-navbar {
+  .db-navbar {
     height: auto;
     flex-wrap: wrap;
     gap: 4px 8px;
@@ -29,49 +30,50 @@ html[data-guvercin-demo] body {
     min-width: 0;
   }
 
-  html[data-guvercin-demo] .db-navbar > .db-search {
+  .db-navbar > .db-search {
     order: 1;
     flex: 1 0 100%;
     min-width: 0;
     max-width: none;
   }
 
-  html[data-guvercin-demo] .db-search input {
+  .db-search input {
     min-width: 0;
   }
 
-  html[data-guvercin-demo] .db-navbar-right,
-  html[data-guvercin-demo] .db-navbar-right__top {
+  .db-navbar-right,
+  .db-navbar-right__top {
     gap: 6px;
     min-width: 0;
   }
 
-  html[data-guvercin-demo] .db-clock {
+  .db-clock,
+  .demo-badge__pill {
     display: none;
   }
 
-  html[data-guvercin-demo] .db-main-menu {
+  .db-main-menu {
     overflow-x: auto;
     max-width: 100%;
   }
 
-  html[data-guvercin-demo] .db-submenu,
-  html[data-guvercin-demo] .db-mail-ribbon,
-  html[data-guvercin-demo] .db-ribbon-actions {
+  .db-submenu,
+  .db-mail-ribbon,
+  .db-ribbon-actions {
     min-width: 0;
     max-width: 100%;
   }
 
-  html[data-guvercin-demo] .db-mail-list-panel,
-  html[data-guvercin-demo] .db-folder-panel,
-  html[data-guvercin-demo] .db-mail-content,
-  html[data-guvercin-demo] .settings-modal,
-  html[data-guvercin-demo] .settings-layout {
-    min-width: 0;
+  .db-mail-list-panel,
+  .db-folder-panel,
+  .db-mail-content,
+  .settings-modal,
+  .settings-layout {
+    min-width: 0 !important;
     max-width: 100%;
   }
 
-  html[data-guvercin-demo] .settings-modal {
+  .settings-modal {
     width: 100vw;
     max-width: 100vw;
     border-radius: 0;
